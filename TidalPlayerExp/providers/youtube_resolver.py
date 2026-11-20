@@ -457,7 +457,8 @@ class YouTubeResolver:
         try:
             await asyncio.shield(registration_task)
         except asyncio.CancelledError:
-            registration_task.cancelled()
+            # Registration owns the child; close may have reaped it since.
+            pass
         except Exception:  # noqa: BLE001 - registration failure must still clean up the child
             registration_task.exception()
         # Registration already owns the child; close may have reaped it since.

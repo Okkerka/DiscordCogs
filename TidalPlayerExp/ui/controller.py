@@ -208,7 +208,10 @@ class PlayerControllerView(discord.ui.LayoutView):
             await interaction.followup.send("No suggestion was selected.", ephemeral=True)
             return
 
-        index = int(select.values[0])
+        try:
+            index = int(select.values[0])
+        except (TypeError, ValueError):
+            index = -1
         if not 0 <= index < len(self.recommendations):
             await interaction.followup.send(
                 "These suggestions expired. Play a track again to refresh them.",

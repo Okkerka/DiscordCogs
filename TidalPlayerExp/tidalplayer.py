@@ -185,7 +185,6 @@ RATELIMIT_MAX_RETRIES = 4
 TPL_LIST_PAGE_SIZE = 15
 SEARCH_BATCH_SIZE = 8
 CONTROLLER_REFRESH_COOLDOWN = 3.0   # seconds between background-only controller edits
-PROGRESS_SLEEP_INTERVAL = 0.0       # Provider and executor limits already pace batch work.
 QUEUED_EMBED_DELETE_DELAY = 60.0    # Keep queue confirmations visible without cluttering chat.
 RECOMMENDATION_SEARCH_CONCURRENCY = 1  # Leave Tidal API capacity for playback requests.
 RECOMMENDATION_LOOKUP_CONCURRENCY = 2  # Reserve at least one Tidal API slot for foreground commands.
@@ -1555,10 +1554,15 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         async def _respond(msg: str) -> None:
-            if not interaction.response.is_done():
-                await interaction.response.send_message(embed=_error_embed(msg), ephemeral=True)
-            else:
-                await interaction.followup.send(embed=_error_embed(msg), ephemeral=True)
+            # The token can expire between the handler failing and the notice;
+            # a stale token is not worth masking the original error over.
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(embed=_error_embed(msg), ephemeral=True)
+                else:
+                    await interaction.followup.send(embed=_error_embed(msg), ephemeral=True)
+            except (discord.HTTPException, discord.Forbidden, discord.NotFound):
+                pass
 
         if isinstance(error, app_commands.CommandOnCooldown):
             await _respond(f"This command is on cooldown. Try again in {error.retry_after:.1f}s.")
@@ -3585,8 +3589,6 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                         upd.set_thumbnail(url=thumbnail_url)
                     await self._edit_progress_message(pmsg, upd)
                     last_up = current_count
-                if PROGRESS_SLEEP_INTERVAL:
-                    await asyncio.sleep(PROGRESS_SLEEP_INTERVAL)
             status = self._import_status(interrupted, cancel_event, capacity=capacity_hit)
             if status == "Finished":
                 final = discord.Embed(
@@ -3653,7 +3655,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             except Exception:
                 pass
             return None
-        tracks, thumb = await asyncio.gather(self.tidal.get_items(alb), _get_thumb())
+        tracks = await self.tidal.get_items(alb)
+        thumb = await _get_thumb()
         await self._process_track_list(ctx, tracks, getattr(alb, "name", aid), lambda t: t, thumbnail_url=thumb)
 
     @playback_request(batch=True)
@@ -3761,10 +3764,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             else:
                 await ctx.send(embed=_error_embed(Messages.ERROR_NO_TRACKS_FOUND))
             return
-        filter_remixes, interactive = await asyncio.gather(
-            self.config.guild(ctx.guild).filter_remixes(),
-            self.config.guild(ctx.guild).interactive_search(),
-        )
+        filter_remixes = await self.config.guild(ctx.guild).filter_remixes()
+        interactive = await self.config.guild(ctx.guild).interactive_search()
         results = await self.tidal.search(query, filter_remixes=filter_remixes)
         if not results:
             await ctx.send(embed=_error_embed(Messages.ERROR_NO_TRACKS_FOUND))
