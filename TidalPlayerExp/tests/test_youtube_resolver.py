@@ -267,11 +267,12 @@ async def test_resolve_uses_canonical_url_explicit_deno_and_safe_child_environme
         "0",
         "--file-access-retries",
         "0",
+        "--force-ipv4",
         "--no-playlist",
         "--format",
         "bestaudio[acodec!=none]/bestaudio/best",
         "--print",
-        '{"url":%(url)j,"http_headers":%(http_headers)j,"acodec":%(acodec)j,"vcodec":%(vcodec)j,"asr":%(asr)j,"audio_channels":%(audio_channels)j,"duration":%(duration)j}',
+        '{"url":%(url)j,"http_headers":%(http_headers)j,"acodec":%(acodec)j,"vcodec":%(vcodec)j,"asr":%(asr)j,"audio_channels":%(audio_channels)j,"duration":%(duration)j,"available_at":%(available_at)j}',
         f"https://www.youtube.com/watch?v={VIDEO_ID}",
     )
     assert args == expected
@@ -394,6 +395,29 @@ async def test_resolved_source_accepts_fractional_and_unknown_durations(tmp_path
         assert (await resolver.resolve(_reference())).duration == expected
     finally:
         await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_resolved_source_carries_a_bounded_start_delay(tmp_path) -> None:
+    base = {
+        "url": "https://rr1---sn-abc.googlevideo.com/stream",
+        "http_headers": {},
+        "acodec": "opus",
+        "vcodec": "none",
+    }
+    now = time.time()
+    for available_at, expected in (
+        (None, 0.0),
+        (now - 10, 0.0),
+        (now + 5, 5.0),
+        (now + 3600, 60.0),
+    ):
+        resolver = _resolver_for({**base, "available_at": available_at}, tmp_path)
+        try:
+            source = await resolver.resolve(_reference())
+        finally:
+            await resolver.close()
+        assert source.start_delay == pytest.approx(expected, abs=1.0)
 
 
 @pytest.mark.asyncio

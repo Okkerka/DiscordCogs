@@ -145,6 +145,10 @@ class ResolvedSource:
     start_time: float = 0.0
     volume: int = 100
     media_only: bool = False
+    # Some providers publish a URL before the CDN will serve it (YouTube
+    # advertises this through yt-dlp's ``available_at`` for ad-bearing
+    # videos). The session waits this long before opening the source.
+    start_delay: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.url, str):
@@ -175,6 +179,13 @@ class ResolvedSource:
             raise ValueError("Volume must be between 0 and 150")
         if not isinstance(self.media_only, bool):
             raise ValueError("Media-only policy must be a boolean")
+        if (
+            isinstance(self.start_delay, bool)
+            or not isinstance(self.start_delay, (int, float))
+            or not math.isfinite(self.start_delay)
+            or self.start_delay < 0
+        ):
+            raise ValueError("Playback start delay is invalid")
 
     def __repr__(self) -> str:
         """Return a constant representation that cannot expose media details."""

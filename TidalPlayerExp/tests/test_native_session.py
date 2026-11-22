@@ -226,6 +226,27 @@ async def test_audio_duration_reaches_start_event_without_mutating_queued_metada
 
 
 @pytest.mark.asyncio
+async def test_source_start_delay_defers_creation_until_the_media_is_fetchable():
+    class DelayedResolver(Resolver):
+        async def resolve(self, reference):
+            await super().resolve(reference)
+            return ResolvedSource("https://example.com/audio", {}, start_delay=0.3)
+
+    voice, factory, sink = Voice(), Factory(), Sink()
+    resolver = DelayedResolver()
+    session = NativePlaybackSession(1, voice, resolver, factory, sink)
+    try:
+        assert await session.enqueue(entry())
+        await asyncio.wait_for(resolver.entered.wait(), 1)
+        await asyncio.sleep(0.05)
+        assert not factory.entered.is_set()
+        await sink.expect("started")
+        assert factory.entered.is_set()
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_pause_during_rebuffer_starts_the_replacement_paused():
     voice, resolver, factory, sink = Voice(), Resolver(), Factory(), Sink()
     session = NativePlaybackSession(1, voice, resolver, factory, sink)

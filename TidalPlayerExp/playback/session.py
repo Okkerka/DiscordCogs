@@ -599,6 +599,10 @@ class NativePlaybackSession:
             self._resolver.resolve(entry.primary), self._resolve_timeout
         )
         resolved = replace(resolved, start_time=entry.start_time, volume=self._volume)
+        if resolved.start_delay > 0:
+            # YouTube withholds ad-bearing media URLs until the pre-roll
+            # window elapses; opening the source earlier returns HTTP 403.
+            await asyncio.sleep(resolved.start_delay)
         # Flat playlist/API metadata can omit duration. Publish the actual
         # resolved duration without mutating the queue entry or known values.
         if entry.meta["duration"] <= 0 and resolved.duration is not None:

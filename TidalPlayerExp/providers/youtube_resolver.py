@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import sys
+import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -34,6 +35,10 @@ _MAX_THUMBNAIL = 2048
 _MAX_STDOUT = 16 * 1024
 _MAX_PLAYLIST_LIMIT = 100
 _VIDEO_DEADLINE = 30.0
+# YouTube refuses to serve an ad-bearing video's media URL until the pre-roll
+# window has elapsed. yt-dlp exposes that moment as ``available_at``; bound the
+# wait so malformed provider data cannot park the queue indefinitely.
+_MAX_START_DELAY = 60.0
 _PLAYLIST_DEADLINE = 45.0
 _GRACE_PERIOD = 0.25
 _REAP_ATTEMPTS = 3
@@ -155,6 +160,13 @@ def _duration_seconds(value: object) -> int | None:
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError
     return max(1, int(value)) if value else None
+
+
+def _start_delay(value: object) -> float:
+    """Return the bounded wait before an extracted media URL becomes fetchable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0.0
+    return min(max(0.0, float(value) - time.time()), _MAX_START_DELAY)
 
 
 def parse_youtube_api_duration(value: object) -> int | None:
@@ -736,11 +748,17 @@ class YouTubeResolver:
             deno = _validated_deno(self._deno_locator())
             dependency_root = self._resolved_dependency_root()
             args = self._common_args(deno, dependency_root) + [
+                # YouTube binds the googlevideo URL to the client address in
+                # its `ip` parameter. On dual-stack hosts that address can be
+                # an IPv6 one FFmpeg does not use (or that rotates), and the
+                # CDN then rejects the fetch with 403. Extract over IPv4 so
+                # the bound address matches the path FFmpeg actually takes.
+                "--force-ipv4",
                 "--no-playlist",
                 "--format",
                 "bestaudio[acodec!=none]/bestaudio/best",
                 "--print",
-                '{"url":%(url)j,"http_headers":%(http_headers)j,"acodec":%(acodec)j,"vcodec":%(vcodec)j,"asr":%(asr)j,"audio_channels":%(audio_channels)j,"duration":%(duration)j}',
+                '{"url":%(url)j,"http_headers":%(http_headers)j,"acodec":%(acodec)j,"vcodec":%(vcodec)j,"asr":%(asr)j,"audio_channels":%(audio_channels)j,"duration":%(duration)j,"available_at":%(available_at)j}',
                 _canonical_video_url(reference.identifier),
             ]
         except Exception:  # noqa: BLE001 - validation errors are deliberately sanitized
@@ -788,6 +806,7 @@ class YouTubeResolver:
                 sample_rate=_positive_int(payload.get("asr")),
                 channels=_positive_int(payload.get("audio_channels")),
                 duration=_duration_seconds(payload.get("duration")),
+                start_delay=_start_delay(payload.get("available_at")),
             )
         except Exception:  # noqa: BLE001 - malformed provider mappings are untrusted
             raise ValueError from None
