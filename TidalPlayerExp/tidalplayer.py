@@ -3205,7 +3205,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if previous.primary.kind is SourceKind.ATTACHMENT:
             return
         # Cancel-and-replace: a slow, already-superseded lookup must not stop
-        # the scheduler from registering a task for the fresh queue end â€” the
+        # the scheduler from registering a task for the fresh queue end — the
         # cancelled task aborts on its own generation check.
         candidate = self._autoplay_tasks.get(guild_id)
         if candidate is not None and not candidate.done():
