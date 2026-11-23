@@ -22,8 +22,8 @@ _REPEAT_LABELS = {"off": "Off", "track": "Track", "queue": "Queue"}
 
 
 def _display(value: object, limit: int) -> str:
-    """Escape provider text, then re-clamp after Markdown escaping expands it."""
-    return clamp_text(escape_display(value, limit), limit)
+    """Escape provider text; escape_display already clamps after expansion."""
+    return escape_display(value, limit)
 
 
 def _requester(entry: PlaybackEntry) -> str:

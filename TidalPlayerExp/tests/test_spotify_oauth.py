@@ -429,7 +429,7 @@ async def test_spotify_playlist_pagination_accepts_current_item_shape(cog) -> No
 
     assert tracks == [wrapper]
     fields = cog.sp.playlist_items.call_args.kwargs["fields"]
-    assert fields == "items(item(name,artists(name),external_ids)),next"
+    assert fields == "items(item(name,artists(name),external_ids,duration_ms)),next"
 
 
 @pytest.mark.asyncio

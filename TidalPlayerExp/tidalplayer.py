@@ -659,7 +659,7 @@ class TidalHandler:
                 return True
             if not force:
                 try:
-                    expiry_time = await self._run_blocking(lambda: self.session.expiry_time, timeout=5.0)
+                    expiry_time = self.session.expiry_time
                     if expiry_time:
                         expiry_aware = _ensure_aware(expiry_time)
                         if _utc_now() + timedelta(hours=2) <= expiry_aware:
@@ -790,7 +790,7 @@ class TidalHandler:
             sleep_secs = 3600
             try:
                 if await self.is_logged_in():
-                    expiry_time = await self._run_blocking(lambda: self.session.expiry_time, timeout=5.0)
+                    expiry_time = self.session.expiry_time
                     if expiry_time:
                         expiry_aware = _ensure_aware(expiry_time)
                         until_expiry = (expiry_aware - _utc_now()).total_seconds()
@@ -801,7 +801,7 @@ class TidalHandler:
             try:
                 if not await self.is_logged_in():
                     continue
-                expiry_time = await self._run_blocking(lambda: self.session.expiry_time, timeout=5.0)
+                expiry_time = self.session.expiry_time
                 if not expiry_time:
                     continue
                 expiry_aware = _ensure_aware(expiry_time)
@@ -1709,7 +1709,10 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if self._closing:
             return
         session = await self.backend.get(guild_id)
-        if session is None or session.snapshot().current or session.snapshot().queued:
+        if session is None:
+            return
+        snapshot = session.snapshot()
+        if snapshot.current or snapshot.queued:
             return
         generation = self._guild_generations[guild_id]
         message = self._controller_messages.pop(guild_id, None)
@@ -2380,10 +2383,6 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         return (await self._admit_entry(ctx, session, entry, show_embed=show_embed, stop_generation=stop_generation)) == "queued"
 
     @staticmethod
-    def _youtube_watch_url(video_id: str) -> str:
-        return f"https://www.youtube.com/watch?v={video_id}"
-
-    @staticmethod
     def _youtube_snippet_metadata(
         video_id: str, snippet: Any, *, duration: int | None = None,
     ) -> YouTubeVideoMetadata:
@@ -2986,7 +2985,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             # edit keeps the fast retry available.
         generation = self._stop_generations[guild_id]
         player = await self._get_session_for_guild(guild_id)
-        entry = player.snapshot().current if player else None
+        snapshot = player.snapshot() if player else None
+        entry = snapshot.current if snapshot else None
         entry_id = entry.entry_id if entry else None
         message = self._controller_messages.get(guild_id)
         if (interaction is not None and interaction.message is not None and message is not None
@@ -3004,7 +3004,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             current = current_player.snapshot().current if current_player else None
             return (current.entry_id if current else None) == entry_id
 
-        paused = player.snapshot().paused if player else False
+        paused = snapshot.paused if snapshot else False
         view = await self._controller_view(guild_id, paused)
         if interaction is not None:
             try:
@@ -3066,9 +3066,12 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             return
         if not await safe_defer(interaction):
             return
-        setting = self.config.guild(interaction.guild).autoplay_enabled
-        enabled = not await setting()
-        await setting.set(enabled)
+        # Read-modify-write under the guild lock: two rapid clicks must net to
+        # one toggle instead of both setting the same state.
+        async with self._guild_lock(interaction.guild.id):
+            setting = self.config.guild(interaction.guild).autoplay_enabled
+            enabled = not await setting()
+            await setting.set(enabled)
         log.info("Autoplay %s for guild %s", "enabled" if enabled else "disabled", interaction.guild.id)
         await self._refresh_controller(interaction.guild.id, interaction)
 
@@ -3332,7 +3335,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             resp = await self._run_spotify(
                 lambda client, o=offset: client.playlist_items(
                     playlist_id, limit=100, offset=o,
-                    fields="items(item(name,artists(name),external_ids)),next",
+                    fields="items(item(name,artists(name),external_ids,duration_ms)),next",
                 ),
                 timeout=20.0,
             )

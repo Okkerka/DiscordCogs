@@ -88,19 +88,18 @@ def _title_forms_from_candidates(identity: str, candidates: set[str]) -> set[str
     """Allow an explicit artist prefix/suffix without dropping song words.
 
     Identities may have had official-marker words stripped while the artist
-    name still carries them (a band named "Audio Bullys"), and separators vary
-    between "Artist Title" and "Artist - Title"; try every spelling.
+    name still carries them (a band named "Audio Bullys"). Every input is
+    normalized text, so the artist joins the title with a single space.
     """
     forms = {identity}
     for candidate in candidates:
         if not candidate:
             continue
-        for separator in (" ", " - "):
-            prefix, suffix = f"{candidate}{separator}", f"{separator}{candidate}"
-            if identity.startswith(prefix):
-                forms.add(identity[len(prefix):])
-            if identity.endswith(suffix):
-                forms.add(identity[:-len(suffix)])
+        prefix, suffix = f"{candidate} ", f" {candidate}"
+        if identity.startswith(prefix):
+            forms.add(identity[len(prefix):])
+        if identity.endswith(suffix):
+            forms.add(identity[:-len(suffix)])
     return forms
 
 

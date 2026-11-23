@@ -63,7 +63,7 @@ def _legacy_ipv4(host: str) -> ipaddress.IPv4Address | None:
             numbers[0] & 0xFF,
         )
     elif len(numbers) == 2:
-        if numbers[1] > 0xFFFFFF:
+        if numbers[0] > 0xFF or numbers[1] > 0xFFFFFF:
             return None
         octets = (
             numbers[0],
@@ -72,7 +72,7 @@ def _legacy_ipv4(host: str) -> ipaddress.IPv4Address | None:
             numbers[1] & 0xFF,
         )
     elif len(numbers) == 3:
-        if numbers[2] > 0xFFFF:
+        if numbers[0] > 0xFF or numbers[1] > 0xFF or numbers[2] > 0xFFFF:
             return None
         octets = (numbers[0], numbers[1], (numbers[2] >> 8) & 0xFF, numbers[2] & 0xFF)
     else:

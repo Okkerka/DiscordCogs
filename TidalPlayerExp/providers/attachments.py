@@ -111,7 +111,7 @@ class AttachmentResolver:
             parts = urlsplit(raw_url)
             port = parts.port
         except ValueError as error:
-            raise ValueError(_ERR_CDN) from error
+            raise ValueError(_ERR_CDN) from None
         if (
             parts.scheme.lower() != "https"
             or parts.hostname not in {"cdn.discordapp.com", "media.discordapp.net"}
@@ -139,7 +139,7 @@ class AttachmentResolver:
         try:
             decoded_filename = unquote(encoded_filename, encoding="utf-8", errors="strict")
         except UnicodeDecodeError as error:
-            raise ValueError(_ERR_LINK) from error
+            raise ValueError(_ERR_LINK) from None
         if (
             decoded_filename != filename or not decoded_filename
             or decoded_filename in {".", ".."}

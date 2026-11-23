@@ -12,6 +12,13 @@ COLOR_RED = discord.Color.red()
 COLOR_TEAL = discord.Color.teal()
 COLOR_PURPLE = discord.Color.purple()
 
+_SOURCE_LABELS = {
+    "soundcloud": "SoundCloud",
+    "bandcamp": "Bandcamp",
+    "youtube": "YouTube",
+    "tidal_video": "TIDAL",
+}
+
 
 class Messages:
     ERROR_NO_TIDALAPI = "tidalapi not installed. Run: `[p]pipinstall tidalapi`"
@@ -48,12 +55,7 @@ def display_source(meta: TrackMeta) -> str:
     source = str(meta.get("source") or "Tidal")
     # Fallback entries carry the enum slug ("youtube", "tidal_video"); the UI
     # labels the same sources with their proper names elsewhere.
-    return {
-        "soundcloud": "SoundCloud",
-        "bandcamp": "Bandcamp",
-        "youtube": "YouTube",
-        "tidal_video": "TIDAL",
-    }.get(source.casefold(), source)
+    return _SOURCE_LABELS.get(source.casefold(), source)
 
 
 def source_link_label(meta: TrackMeta) -> str:

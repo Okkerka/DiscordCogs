@@ -12,6 +12,7 @@ from TidalPlayerExp.domain.media_hosts import (
     BLOCKED,
     LOOPBACK,
     PUBLIC,
+    _legacy_ipv4,
     classify_media_host,
 )
 from TidalPlayerExp.playback.ffmpeg import _public_media_url
@@ -61,6 +62,21 @@ def test_public_hostnames_stay_public(host):
 @pytest.mark.parametrize("host", ["not a host", "example", "example..com", "-bad-.com"])
 def test_malformed_hostnames_are_blocked(host):
     assert classify_media_host(host) == BLOCKED
+
+
+@pytest.mark.parametrize("host", [
+    "256.1",       # a.b form: leading octet exceeds 0xFF, inet_aton rejects it
+    "300.1",
+    "256.1.1",     # a.b.c form: first octet exceeds 0xFF
+    "1.256.1",     # a.b.c form: middle octet exceeds 0xFF (must not become 2.0.0.1)
+    "999.1.1",
+])
+def test_out_of_range_legacy_ipv4_leading_octets_are_not_addresses(host):
+    # inet_aton requires every leading octet <= 0xFF; an out-of-range component
+    # is not an address at all, so it must fall through to hostname policy
+    # rather than raise AddressValueError or map to a different canonical IP.
+    assert _legacy_ipv4(host) is None
+    assert classify_media_host(host) == PUBLIC
 
 
 @pytest.mark.parametrize("url", [

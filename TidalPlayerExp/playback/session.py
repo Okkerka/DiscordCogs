@@ -293,8 +293,12 @@ class NativePlaybackSession:
         async with self._lock:
             if self._closed or self._current is None or not 0 <= seconds < self._current.meta["duration"]:
                 return False
+            previous = self._runner
             barrier = self._replace_current(float(seconds))
-        await self._wait_predecessor(barrier)
+        # A sink can reenter seek from the worker itself; mirror skip and return
+        # so the old worker can unwind instead of awaiting its own cleanup.
+        if previous is not asyncio.current_task():
+            await self._wait_predecessor(barrier)
         return True
 
     async def set_volume(self, percent: int) -> None:
@@ -308,12 +312,15 @@ class NativePlaybackSession:
                 return
             self._volume = percent
             barrier = None
+            previous = None
             if self._current is not None:
                 # Rebuffer at the position the listener is hearing, even when
                 # the track length is unknown: restarting at zero would replay
                 # the song from the beginning on every volume change.
+                previous = self._runner
                 barrier = self._replace_current(self._position())
-        await self._wait_predecessor(barrier)
+        if previous is not asyncio.current_task():
+            await self._wait_predecessor(barrier)
 
     async def set_paused(self, paused: bool) -> bool:
         """Pause or resume the active track, surviving rebuffer windows."""

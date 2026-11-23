@@ -13,6 +13,7 @@ import math
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 import unicodedata
@@ -321,7 +322,7 @@ def _signal_process_group(pid: int, name: str) -> bool:
     if callable(killpg) and callable(getpgid) and isinstance(value, int):
         try:
             killpg(getpgid(pid), value)
-        except (OSError, ProcessLookupError):
+        except OSError:
             return False
         return True
     return False
@@ -427,8 +428,8 @@ class YouTubeResolver:
             "shell": False,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(__import__("subprocess"), "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                __import__("subprocess"), "CREATE_NO_WINDOW", 0
+            kwargs["creationflags"] = (
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
             )
         else:
             kwargs["start_new_session"] = True
@@ -644,7 +645,7 @@ class YouTubeResolver:
             if getattr(child, "returncode", None) is not None:
                 return True
             if isinstance(pid, int) and pid > 0 and os.name != "nt":
-                with contextlib.suppress(ProcessLookupError, OSError):
+                with contextlib.suppress(OSError):
                     signaled = _signal_process_group(pid, "SIGTERM")
                     if not signaled:
                         terminate = getattr(child, "terminate", None)
@@ -670,7 +671,7 @@ class YouTubeResolver:
                 return True
             helper_reaped = True
             if isinstance(pid, int) and pid > 0 and os.name != "nt":
-                with contextlib.suppress(ProcessLookupError, OSError):
+                with contextlib.suppress(OSError):
                     _signal_process_group(pid, "SIGKILL")
             elif isinstance(pid, int) and pid > 0 and os.name == "nt":
                 helper_reaped = await self._force_windows_tree(pid)
@@ -688,7 +689,7 @@ class YouTubeResolver:
     async def _wait_bounded(self, child: Any) -> bool:
         try:
             await asyncio.wait_for(child.wait(), timeout=_GRACE_PERIOD)
-        except (asyncio.TimeoutError, OSError, ProcessLookupError):
+        except (asyncio.TimeoutError, OSError):
             return False
         except Exception:  # noqa: BLE001 - process wait failures are sanitized
             return False
