@@ -171,6 +171,7 @@ COG_LOAD_TIMEOUT = 90.0
 TPL_LIST_PAGE_SIZE = 15
 SEARCH_BATCH_SIZE = 8
 CONTROLLER_REFRESH_COOLDOWN = 3.0   # seconds between background-only controller edits
+CONTROLLER_PROGRESS_INTERVAL = 10.0  # seconds between live progress bar refreshes
 QUEUED_EMBED_DELETE_DELAY = 60.0    # Keep queue confirmations visible without cluttering chat.
 RECOMMENDATION_SEARCH_CONCURRENCY = 1  # Leave Tidal API capacity for playback requests.
 RECOMMENDATION_LOOKUP_CONCURRENCY = 2  # Reserve at least one Tidal API slot for foreground commands.
@@ -224,7 +225,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         "_controller_messages", "_playback_channels", "_controller_meta", "_recent_track_ids",
         "_recent_track_signatures", "_autoplay_tasks",
         "_recommendation_cache", "_recommendation_tasks", "_recommendation_task_sources",
-        "_controller_recommendation_tasks", "_controller_last_refresh", "_current_entries",
+        "_controller_recommendation_tasks", "_progress_tasks", "_controller_last_refresh", "_current_entries",
         "_recommendation_lookup_slots", "_lastfm_session", "youtube_resolver", "source_factory", "_closing", "_guild_generations",
         "_persistent_view", "_controller_views", "_controller_locks", "_stop_generations", "public_audio_resolver",
         "_spotify_auth_manager", "_spotify_refresh_token", "_spotify_fingerprint", "_spotify_retry_after",
@@ -300,6 +301,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         self._recommendation_tasks: Dict[int, asyncio.Task[List[Any]]] = {}
         self._recommendation_task_sources: Dict[int, str] = {}
         self._controller_recommendation_tasks: Dict[int, asyncio.Task[None]] = {}
+        self._progress_tasks: Dict[int, asyncio.Task[None]] = {}
         self._controller_last_refresh: Dict[int, float] = {}
 
 
@@ -411,6 +413,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             *self._autoplay_tasks.values(),
             *self._recommendation_tasks.values(),
             *self._controller_recommendation_tasks.values(),
+            *self._progress_tasks.values(),
         }
         for task in tasks:
             task.cancel()
@@ -724,11 +727,21 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if previous is not None and previous.entry_id == entry.entry_id:
             return
         if previous is not None and entry.replaces_entry_id == previous.entry_id:
-            # Seeking/rebuffering is not a new song. Keep the existing panel,
-            # recommendations, and listening history without any Discord edit.
+            # Seeking/rebuffering is not a new song. Update the existing panel
+            # in place without reposting or disturbing recommendations/history.
             self._current_entries[guild_id] = entry
             self._current_meta[guild_id] = entry.meta
             self._controller_meta[guild_id] = entry.meta
+            self._cancel_controller_progress(guild_id)
+            await self._refresh_controller(guild_id, force=True)
+            session = await self.backend.get(guild_id)
+            if (
+                session is not None
+                and not session.snapshot().paused
+                and await self._entry_is_current(guild_id, entry.entry_id)
+                and guild_id in self._controller_messages
+            ):
+                self._schedule_controller_progress(guild_id)
             return
         self._guild_generations[guild_id] += 1
         self._cancel_guild_background_tasks(guild_id)
@@ -736,9 +749,13 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         self._current_meta[guild_id] = entry.meta
         self._controller_meta[guild_id] = entry.meta
         self._remember_track(guild_id, entry.meta)
-        await self._resend_controller_for_track_start(guild_id=guild_id)
+        published = await self._resend_controller_for_track_start(guild_id=guild_id)
         if await self._entry_is_current(guild_id, entry.entry_id):
             self._schedule_controller_recommendations(guild_id)
+            if published:
+                session = await self.backend.get(guild_id)
+                if session is not None and not session.snapshot().paused:
+                    self._schedule_controller_progress(guild_id)
 
     async def track_failed(self, guild_id: int, entry: PlaybackEntry, reason: str) -> None:
         """One sanitized error; the session owns advancement."""
@@ -773,6 +790,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         rec_task = self._controller_recommendation_tasks.pop(guild_id, None)
         if rec_task is not None and not rec_task.done():
             rec_task.cancel()
+        self._cancel_controller_progress(guild_id)
         message = self._controller_messages.pop(guild_id, None)
         self._stop_controller_view(guild_id)
         self._current_entries.pop(guild_id, None)
@@ -1315,6 +1333,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             self._autoplay_tasks,
             self._recommendation_tasks,
             self._controller_recommendation_tasks,
+            self._progress_tasks,
         ):
             task = tasks.pop(guild_id, None)
             if task is not None and task is not current_task:
@@ -1877,6 +1896,86 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 self._recommendation_cache[guild_id] = (source, recommendations)
         return recommendations
 
+    def _cancel_controller_progress(self, guild_id: int) -> None:
+        """Cancel any periodic progress bar updater for *guild_id*."""
+        task = self._progress_tasks.pop(guild_id, None)
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+
+    def _schedule_controller_progress(self, guild_id: int) -> None:
+        """Start or keep one periodic progress bar updater for the active track."""
+        if self._closing or guild_id not in self._controller_messages:
+            return
+        entry = self._current_entries.get(guild_id)
+        if entry is None:
+            return
+        expected_name = f"tidalplayer-controller-progress-{guild_id}-{entry.entry_id}"
+        existing = self._progress_tasks.get(guild_id)
+        if existing is not None and not existing.done():
+            if existing.get_name() == expected_name:
+                return
+            existing.cancel()
+        task = asyncio.create_task(
+            self._controller_progress_loop(guild_id, entry.entry_id),
+            name=expected_name,
+        )
+        self._progress_tasks[guild_id] = task
+
+    async def _controller_progress_loop(self, guild_id: int, entry_id: str) -> None:
+        """Refresh the live controller panel periodically while a track plays."""
+        consecutive_failures = 0
+        try:
+            while not self._closing:
+                base_interval = float(CONTROLLER_PROGRESS_INTERVAL)
+                if base_interval <= 0:
+                    break
+                delay = (
+                    base_interval
+                    if consecutive_failures == 0
+                    else min(60.0, base_interval * (2 ** consecutive_failures))
+                )
+                await asyncio.sleep(delay)
+                if self._closing or guild_id not in self._controller_messages:
+                    break
+                current_entry = self._current_entries.get(guild_id)
+                if current_entry is None or current_entry.entry_id != entry_id:
+                    break
+                session = await self.backend.get(guild_id)
+                if session is None:
+                    break
+                snapshot = session.snapshot()
+                if (
+                    snapshot.current is None
+                    or snapshot.current.entry_id != entry_id
+                    or snapshot.paused
+                ):
+                    break
+                updated = await self._refresh_controller(guild_id, force=True)
+                if updated:
+                    consecutive_failures = 0
+                else:
+                    if guild_id not in self._controller_messages:
+                        break
+                    consecutive_failures += 1
+                    if consecutive_failures >= 3:
+                        break
+                duration = snapshot.current.meta.get("duration")
+                if (
+                    isinstance(duration, int)
+                    and not isinstance(duration, bool)
+                    and duration > 0
+                    and snapshot.position >= duration
+                ):
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.debug("Controller progress loop stopped for guild %s (%s)", guild_id, type(error).__name__)
+        finally:
+            task = asyncio.current_task()
+            if task is not None and self._progress_tasks.get(guild_id) is task:
+                self._progress_tasks.pop(guild_id, None)
+
     def _schedule_controller_recommendations(self, guild_id: int) -> None:
         """Populate the controller suggestions after its first, immediate send."""
         meta = self._controller_meta.get(guild_id) or self._current_meta.get(guild_id)
@@ -2113,23 +2212,23 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
     async def _refresh_controller(
         self, guild_id: int, interaction: discord.Interaction | None = None,
         *, force: bool = False,
-    ) -> None:
+    ) -> bool:
         async with self._controller_lock(guild_id):
-            await self._refresh_controller_locked(guild_id, interaction, force=force)
+            return await self._refresh_controller_locked(guild_id, interaction, force=force)
 
     async def _refresh_controller_locked(
         self, guild_id: int, interaction: discord.Interaction | None = None,
         *, force: bool = False,
-    ) -> None:
+    ) -> bool:
         if self._closing:
-            return
+            return False
         if interaction is None and guild_id not in self._controller_messages:
-            return
+            return False
         now = asyncio.get_running_loop().time()
         if interaction is None and not force:
             last = self._controller_last_refresh.get(guild_id, 0.0)
             if now - last < CONTROLLER_REFRESH_COOLDOWN:
-                return
+                return False
             # The timestamp is written after a successful edit below: a failed
             # edit keeps the fast retry available.
         generation = self._stop_generations[guild_id]
@@ -2141,7 +2240,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if (interaction is not None and interaction.message is not None and message is not None
                 and interaction.message is not message
                 and getattr(interaction.message, "id", None) != getattr(message, "id", None)):
-            return
+            return False
 
         async def still_current() -> bool:
             if (self._closing or generation != self._stop_generations[guild_id]
@@ -2179,13 +2278,14 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 # The interaction token or panel is unusable here; the previous
                 # view stays registered and the next background refresh retries.
                 log.debug("Could not refresh the controller panel for guild %s", guild_id)
-                return
+                return False
             if not await still_current():
-                return
+                return False
             if interaction.message is not None:
                 self._controller_messages[guild_id] = interaction.message
             self._controller_last_refresh[guild_id] = now
-        elif message is not None:
+            return True
+        if message is not None:
             try:
                 await self._activate_controller_view_locked(
                     guild_id, view, lambda active_view: message.edit(view=active_view, allowed_mentions=discord.AllowedMentions.none()),
@@ -2197,12 +2297,17 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 if self._controller_messages.get(guild_id) is message:
                     self._controller_messages.pop(guild_id, None)
                     self._stop_controller_view(guild_id)
+                return False
             except discord.HTTPException:
                 # Transient edit failure (429/5xx): keep the mapping and retry
                 # on a later refresh instead of abandoning a live panel.
                 log.debug("Could not refresh the controller message for guild %s", guild_id)
-            else:
-                self._controller_last_refresh[guild_id] = now
+                return False
+            if not await still_current():
+                return False
+            self._controller_last_refresh[guild_id] = now
+            return True
+        return False
 
 
     async def controller_toggle_autoplay(self, interaction: discord.Interaction) -> None:
@@ -2239,10 +2344,18 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         # one toggle instead of both setting the same state.
         async with self._guild_lock(interaction.guild.id):
             session = await self.backend.get(interaction.guild.id)
-            if session is None or not await session.set_paused(not session.snapshot().paused):
+            if session is None:
+                await safe_followup(interaction, "No active player is available.", ephemeral=True)
+                return
+            new_paused = not session.snapshot().paused
+            if not await session.set_paused(new_paused):
                 await safe_followup(interaction, "No active player is available.", ephemeral=True)
                 return
         await self._refresh_controller(interaction.guild.id, interaction)
+        if new_paused:
+            self._cancel_controller_progress(interaction.guild.id)
+        else:
+            self._schedule_controller_progress(interaction.guild.id)
 
     async def controller_stop(self, interaction: discord.Interaction) -> None:
         """Stop the player and clear its queue, regardless of the current track."""
@@ -3335,6 +3448,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         )
         if not refreshed:
             await ctx.send(embed=_error_embed("Could not refresh the player panel. Playback may have changed."))
+        elif not snapshot.paused:
+            self._schedule_controller_progress(ctx.guild.id)
 
     @commands.hybrid_command(name="queue")
     @commands.guild_only()

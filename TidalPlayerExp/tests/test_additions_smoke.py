@@ -90,18 +90,25 @@ def test_playback_cooldown_reads_the_query_from_a_prefix_invocation() -> None:
 
 def test_track_info_displays_position_and_remaining() -> None:
     meta = _meta(duration=200)
-    info = _track_info(meta, autoplay_enabled=False, position=50.0)
+    info = _track_info(meta, autoplay_enabled=False, position=50.0, now=1000.0)
     assert "**Duration:** 03:20" in info
-    assert "**Position (snapshot):** 00:50 / 03:20 · **Remaining:** 02:30" in info
+    assert "**Progress:** `00:50` ━━━━●─────────── `03:20`" in info
+    assert "**Remaining:** 02:30 · Ends <t:1150:R>" in info
+
+    paused_info = _track_info(meta, autoplay_enabled=False, position=50.0, paused=True, now=1000.0)
+    assert "**Progress:** `00:50` ━━━━●─────────── `03:20` *(Paused)*" in paused_info
+    assert "**Remaining:** 02:30" in paused_info
+    assert "<t:" not in paused_info
 
 
 @pytest.mark.asyncio
 async def test_controller_view_renders_position_and_remaining(cog) -> None:
     meta = _meta(duration=180)
-    view = PlayerControllerView(cog, meta=meta, position=60.0)
+    view = PlayerControllerView(cog, meta=meta, position=60.0, now=1000.0)
     texts = [item.content for item in view.walk_children() if hasattr(item, "content")]
     combined = "\n".join(texts)
-    assert "**Position (snapshot):** 01:00 / 03:00 · **Remaining:** 02:00" in combined
+    assert "**Progress:** `01:00` ━━━━━●────────── `03:00`" in combined
+    assert "**Remaining:** 02:00 · Ends <t:1120:R>" in combined
 
 
 @pytest.mark.asyncio

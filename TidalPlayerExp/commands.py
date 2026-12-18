@@ -331,6 +331,10 @@ class PlaybackCommands:
             await self._reply(ctx, ("Paused." if paused else "Resumed.") if changed else "Nothing is playing.")
             if changed:
                 await self._refresh_controller(ctx.guild.id, force=True)
+                if paused:
+                    self._cancel_controller_progress(ctx.guild.id)
+                else:
+                    self._schedule_controller_progress(ctx.guild.id)
 
     @commands.hybrid_command(name="skip")
     @commands.guild_only()

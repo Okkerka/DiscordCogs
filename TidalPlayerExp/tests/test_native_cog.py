@@ -25,7 +25,7 @@ async def test_seek_leaves_controller_untouched_but_new_tracks_resend(cog, nativ
     assert cog._current_entries[1] is current
     if rebuffer:
         cog._resend_controller_for_track_start.assert_not_awaited()
-        cog._refresh_controller.assert_not_awaited()
+        cog._refresh_controller.assert_awaited_once_with(1, force=True)
     else:
         cog._resend_controller_for_track_start.assert_awaited_once_with(guild_id=1)
 

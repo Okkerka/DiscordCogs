@@ -259,9 +259,10 @@ files whose duration FFmpeg cannot determine still display `Unknown`.
 Uploaded files do not trigger autoplay or recommendation searches, and their
 controllers omit those controls. The server's autoplay setting for regular music
 is unchanged; manually queued tracks still play normally after an upload.
-The player panel's position is a snapshot, refreshed by `now` or controls that
-change the panel, not a live counter. Seek/replay and volume rebuffering leave
-the existing controller untouched: no repost and no edit.
+The player panel displays a visual progress bar and a live Discord countdown
+(`Ends <t:...:R>`), refreshes in place every 10 seconds while playing, and
+freezes while paused. Seek, replay, and volume rebuffering update the existing
+panel in place without reposting it.
 
 After updating, reload `TidalPlayerExp` and synchronize this cog's slash commands
 using your bot's normal Red slash-command setup. Command names such as `play`,

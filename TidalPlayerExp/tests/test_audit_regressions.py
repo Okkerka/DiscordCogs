@@ -312,3 +312,100 @@ async def test_spotify_revoked_oauth_falls_back_to_client_credentials(cog) -> No
 
     assert cog.sp is fallback_client
     assert cog._spotify_auth_manager is None
+
+
+# 11. Live progress bar & ticker
+def test_progress_bar_and_track_info_variants() -> None:
+    from TidalPlayerExp.ui.controller import _progress_bar, _track_info
+
+    assert _progress_bar(0, 100) == "●───────────────"
+    assert _progress_bar(100, 100) == "━━━━━━━━━━━━━━━●"
+    assert _progress_bar(150, 100) == "━━━━━━━━━━━━━━━●"
+
+    finite = {
+        "title": "Long Mix",
+        "artist": "DJ",
+        "album": None,
+        "duration": 200,
+        "quality": "LOSSLESS",
+        "image": None,
+        "share_url": None,
+        "audio_resolution": None,
+        "track_id": 1,
+    }
+    playing = _track_info(finite, autoplay_enabled=False, position=50.0, paused=False, now=1000.0)
+    assert "Ends <t:1150:R>" in playing
+    assert "*(Paused)*" not in playing
+
+    paused = _track_info(finite, autoplay_enabled=False, position=50.0, paused=True, now=1000.0)
+    assert "*(Paused)*" in paused
+    assert "<t:" not in paused
+
+    at_end = _track_info(finite, autoplay_enabled=False, position=250.0, paused=False, now=1000.0)
+    assert "**Progress:** `03:20` ━━━━━━━━━━━━━━━● `03:20`" in at_end
+    assert "**Remaining:** 00:00" in at_end
+    assert "Ends <t:" not in at_end
+
+    unknown = {**finite, "duration": 0}
+    live = _track_info(unknown, autoplay_enabled=False, position=42.0, paused=False, now=1000.0)
+    assert "**Progress:** `00:42` · Started <t:958:R>" in live
+    live_paused = _track_info(unknown, autoplay_enabled=False, position=42.0, paused=True, now=1000.0)
+    assert "**Progress:** `00:42` *(Paused)*" in live_paused
+    assert "<t:" not in live_paused
+
+
+@pytest.mark.asyncio
+async def test_controller_progress_loop_updates_and_stops_cleanly(cog, monkeypatch) -> None:
+    module = __import__(cog.__class__.__module__, fromlist=["CONTROLLER_PROGRESS_INTERVAL"])
+    monkeypatch.setattr(module, "CONTROLLER_PROGRESS_INTERVAL", 0.005)
+
+    current = entry(1)
+    cog._current_entries[1] = current
+    cog._controller_messages[1] = SimpleNamespace(id=101, delete=AsyncMock())
+    paused = False
+    position = 10.0
+
+    def snap():
+        return PlaybackSnapshot(current, (), paused, 22, position=position)
+
+    session = SimpleNamespace(snapshot=snap)
+    cog.backend = SimpleNamespace(get=AsyncMock(return_value=session), close=AsyncMock())
+
+    calls = 0
+
+    async def fake_refresh(guild_id, *, force=False):
+        nonlocal calls, paused
+        calls += 1
+        assert guild_id == 1 and force is True
+        if calls >= 2:
+            paused = True
+        return True
+
+    cog._refresh_controller = AsyncMock(side_effect=fake_refresh)
+    await asyncio.wait_for(cog._controller_progress_loop(1, current.entry_id), timeout=2.0)
+    assert calls == 2
+    assert 1 not in cog._progress_tasks
+
+    # Stops after 3 consecutive failed refreshes.
+    paused = False
+    cog._refresh_controller = AsyncMock(return_value=False)
+    await asyncio.wait_for(cog._controller_progress_loop(1, current.entry_id), timeout=2.0)
+    assert cog._refresh_controller.await_count == 3
+
+    # Cancelled on queue_ended and cog_unload.
+    monkeypatch.setattr(module, "CONTROLLER_PROGRESS_INTERVAL", 60.0)
+    cog._schedule_controller_progress(1)
+    task = cog._progress_tasks[1]
+    session_empty = SimpleNamespace(snapshot=lambda: PlaybackSnapshot(None, (), False, 22))
+    cog.backend = SimpleNamespace(get=AsyncMock(return_value=session_empty), close=AsyncMock())
+    await cog.queue_ended(1, current)
+    await asyncio.sleep(0)
+    assert task.cancelled() or task.done()
+    assert 1 not in cog._progress_tasks
+
+    cog._current_entries[1] = current
+    cog._controller_messages[1] = SimpleNamespace(id=102)
+    cog._schedule_controller_progress(1)
+    unload_task = cog._progress_tasks[1]
+    await cog.cog_unload()
+    assert unload_task.cancelled() or unload_task.done()

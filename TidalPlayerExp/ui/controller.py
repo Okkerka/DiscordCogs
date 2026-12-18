@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +27,21 @@ def _short(value: str, limit: int = 100) -> str:
     return clamp_text(value, limit)
 
 
-def _track_info(meta: TrackMeta, *, autoplay_enabled: bool, position: float | None = None) -> str:
+def _progress_bar(position: float, duration: int, width: int = 16) -> str:
+    """Render a compact text progress bar with a knob positioned by elapsed ratio."""
+    ratio = max(0.0, min(1.0, position / duration)) if duration > 0 else 0.0
+    knob = min(width - 1, round(ratio * (width - 1)))
+    return "━" * knob + "●" + "─" * (width - 1 - knob)
+
+
+def _track_info(
+    meta: TrackMeta,
+    *,
+    autoplay_enabled: bool,
+    position: float | None = None,
+    paused: bool = False,
+    now: float | None = None,
+) -> str:
     # These budgets also reserve space for next-up text and controller labels
     # within Discord's 4000-character Components V2 message budget.
     title = escape_display(meta.get("title"), 512) or "Unknown track"
@@ -53,15 +68,32 @@ def _track_info(meta: TrackMeta, *, autoplay_enabled: bool, position: float | No
         and math.isfinite(position)
         and position >= 0
     ):
+        clock = time.time() if now is None else now
         dur_seconds = meta.get("duration")
         if isinstance(dur_seconds, int) and not isinstance(dur_seconds, bool) and dur_seconds > 0:
-            elapsed_s = min(dur_seconds, int(position))
+            clamped = min(float(dur_seconds), float(position))
+            elapsed_s = min(dur_seconds, int(clamped))
+            remaining_s = max(0, dur_seconds - elapsed_s)
             elapsed = format_duration(elapsed_s)
-            remaining = format_duration(max(0, dur_seconds - elapsed_s))
-            info += f"\n**Position (snapshot):** {elapsed} / {duration} · **Remaining:** {remaining}"
+            remaining = format_duration(remaining_s)
+            bar = _progress_bar(clamped, dur_seconds)
+            if paused:
+                info += f"\n**Progress:** `{elapsed}` {bar} `{duration}` *(Paused)*"
+                info += f"\n**Remaining:** {remaining}"
+            else:
+                info += f"\n**Progress:** `{elapsed}` {bar} `{duration}`"
+                if remaining_s > 0:
+                    ends_at = int(round(clock + max(0.0, dur_seconds - clamped)))
+                    info += f"\n**Remaining:** {remaining} · Ends <t:{ends_at}:R>"
+                else:
+                    info += f"\n**Remaining:** {remaining}"
         else:
             elapsed = format_duration(int(position))
-            info += f"\n**Position (snapshot):** {elapsed}"
+            if paused:
+                info += f"\n**Progress:** `{elapsed}` *(Paused)*"
+            else:
+                started_at = int(round(clock - float(position)))
+                info += f"\n**Progress:** `{elapsed}` · Started <t:{started_at}:R>"
     if source_url:
         info += f"\n[Open in {escape_display(source_link_label(meta), 64)}]({source_url})"
     return info
@@ -79,6 +111,7 @@ class PlayerControllerView(discord.ui.LayoutView):
         paused: bool = False,
         next_up: TrackMeta | None = None,
         position: float | None = None,
+        now: float | None = None,
     ) -> None:
         super().__init__(timeout=None)
         self.cog = cog
@@ -88,6 +121,7 @@ class PlayerControllerView(discord.ui.LayoutView):
         self.paused = paused
         self.next_up = next_up or {}
         self.position = position
+        self._now = now
         self._build_layout()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -112,7 +146,13 @@ class PlayerControllerView(discord.ui.LayoutView):
         title = str(self.meta.get("title") or "Unknown track")
         image_url = safe_display_url(self.meta.get("image"), 2048)
         autoplay_state = "On" if self.autoplay_enabled else "Off"
-        info = _track_info(self.meta, autoplay_enabled=self.autoplay_enabled, position=self.position)
+        info = _track_info(
+            self.meta,
+            autoplay_enabled=self.autoplay_enabled,
+            position=self.position,
+            paused=self.paused,
+            now=self._now,
+        )
         next_title = escape_display(self.next_up.get("title") or "", 512)
         next_artist = escape_display(self.next_up.get("artist") or "")
         if next_title:
