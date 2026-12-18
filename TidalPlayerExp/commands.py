@@ -8,6 +8,7 @@ import discord
 from redbot.core import commands
 
 from .domain.normalization import format_duration
+from .playback.errors import PlaybackUnavailable
 from .playback.interfaces import PlaybackSession
 from .playback.requests import current_request, playback_request
 from .providers.urls import parse_provider_url
@@ -48,17 +49,37 @@ def _cooldown_query(ctx: commands.Context) -> str:
     interaction = getattr(ctx, "interaction", None)
     data = getattr(interaction, "data", None) if interaction is not None else None
     if data:
+        def _find_query(options: list[object]) -> str | None:
+            for option in options:
+                if not isinstance(option, dict):
+                    continue
+                nested = option.get("options")
+                if isinstance(nested, list):
+                    found = _find_query(nested)
+                    if found is not None:
+                        return found
+                if str(option.get("name", "")).lower() == "query":
+                    return str(option.get("value", "")).lower()
+            return None
+
         options = data.get("options") or []
-        return " ".join(str(option.get("value", "")) for option in options).lower()
+        query_val = _find_query(options)
+        if query_val is not None:
+            return query_val
+        return " ".join(str(option.get("value", "")) for option in options if isinstance(option, dict)).lower()
     message = getattr(ctx, "message", None)
     content = str(getattr(message, "content", "") or "")
     prefix = str(getattr(ctx, "prefix", "") or "")
     if prefix and content.startswith(prefix):
-        content = content[len(prefix):]
+        content = content[len(prefix):].lstrip()
     command = getattr(ctx, "command", None)
     name = str(getattr(command, "qualified_name", "") or "")
     if name and content.lower().startswith(name.lower()):
-        content = content[len(name):]
+        content = content[len(name):].lstrip()
+    if name.lower() == "playfrom":
+        parts = content.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in {"tidal", "youtube", "soundcloud"}:
+            content = parts[1]
     return content.lower()
 
 
@@ -105,6 +126,10 @@ class PlaybackCommands:
                 # answered, so abort the invocation instead of leaving an
                 # unhandled task exception in the command tree.
                 raise asyncio.CancelledError from None
+            except (discord.InteractionResponded, discord.HTTPException) as error:
+                if isinstance(error, discord.InteractionResponded) or getattr(error, "code", None) == 40060:
+                    return
+                raise
 
     async def cog_before_invoke(self, ctx: commands.Context) -> None:
         if getattr(ctx, "interaction", None) is not None:
@@ -140,7 +165,7 @@ class PlaybackCommands:
         self._stop_generations[guild_id] += 1
         self._guild_generations[guild_id] += 1
         event = self._cancel_events.get(guild_id)
-        if event is None:
+        if event is None or event.is_set():
             return
         event.set()
         # The owner task releases the claim when it reaches its finally block;
@@ -148,7 +173,13 @@ class PlaybackCommands:
         # so a later request is not rejected as "batch in progress" forever.
         task = asyncio.create_task(self._release_batch_after_grace(guild_id, event))
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self._tasks.discard(finished)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(_done)
 
     async def _release_batch_after_grace(self, guild_id: int, event: asyncio.Event) -> None:
         """Release a cancelled batch claim once its wind-down grace expires."""
@@ -181,15 +212,23 @@ class PlaybackCommands:
         if ctx.guild is None or self._closing:
             return False
         channel = getattr(getattr(ctx.author, "voice", None), "channel", None)
+        if channel is None:
+            return False
         connecting = getattr(getattr(ctx.guild, "voice_client", None), "channel", None)
-        target_id = session.snapshot().channel_id if session is not None else getattr(connecting, "id", None)
-        return channel is not None and (target_id is None or target_id == channel.id)
+        connecting_id = getattr(connecting, "id", None)
+        if session is not None:
+            target_id = session.snapshot().channel_id or connecting_id
+            return target_id is not None and target_id == channel.id
+        return connecting_id is None or connecting_id == channel.id
 
     @commands.hybrid_command(name="stop")
     @commands.guild_only()
     async def stop_command(self, ctx: commands.Context) -> None:
         """Stop playback, clear waiting songs, and cancel pending imports/lookups."""
         await self._defer(ctx)
+        if ctx.guild is None:
+            await self._reply(ctx, "Playback is unavailable here.")
+            return
         session = await self.backend.get(ctx.guild.id)
         if not self._can_cancel_request(ctx, session):
             await self._reply(ctx, "Join the bot's voice channel to stop playback.")
@@ -211,7 +250,8 @@ class PlaybackCommands:
             return
         # `session.remove` already released the entry's lease and attachment.
         await self._reply(ctx, f"Removed #{index}: {escape_display(removed.meta['title'])}.")
-        await self._refresh_controller(ctx.guild.id, force=True)
+        if index == 1:
+            await self._refresh_controller(ctx.guild.id, force=True)
 
     @remove_command.command(name="all")
     async def remove_all(self, ctx: commands.Context) -> None:
@@ -232,7 +272,8 @@ class PlaybackCommands:
         # `clear_queue` releases each removed entry's lease; no extra discard.
         count = await session.clear_queue() if session is not None else 0
         await self._reply(ctx, f"Cleared {count} waiting track(s). Current playback continues.")
-        await self._refresh_controller(ctx.guild.id, force=True)
+        if count > 0:
+            await self._refresh_controller(ctx.guild.id, force=True)
 
     @commands.hybrid_command(name="clear")
     @commands.guild_only()
@@ -244,11 +285,17 @@ class PlaybackCommands:
     @commands.guild_only()
     async def volume_command(self, ctx: commands.Context, percent: int | None = None) -> None:
         """Show or set server volume, from 0 (muted) to 150 percent."""
+        if percent is None:
+            await self._defer(ctx)
+            if ctx.guild is None or self._closing:
+                await self._reply(ctx, "Playback is unavailable here.")
+                return
+            session = await self.backend.get(ctx.guild.id)
+            current_vol = session.snapshot().volume if session is not None else await self.config.guild(ctx.guild).volume()
+            await self._reply(ctx, f"Volume: {current_vol}%.")
+            return
         session = await self._control_session(ctx)
         if session is None:
-            return
-        if percent is None:
-            await self._reply(ctx, f"Volume: {session.snapshot().volume}%.")
             return
         if not 0 <= percent <= 150:
             await self._reply(ctx, "Volume must be between 0 and 150.")
@@ -257,7 +304,11 @@ class PlaybackCommands:
             if self._closing or await self.backend.get(ctx.guild.id) is not session:
                 await self._reply(ctx, "The voice session changed. Try volume again.")
                 return
-            await session.set_volume(percent)
+            try:
+                await session.set_volume(percent)
+            except PlaybackUnavailable:
+                await self._reply(ctx, "The voice session changed. Try volume again.")
+                return
             await self.config.guild(ctx.guild).volume.set(percent)
         await self._reply(ctx, f"Volume: {percent}%." + (" Amplification is peak-limited." if percent > 100 else ""))
 
@@ -307,7 +358,7 @@ class PlaybackCommands:
         if session is not None:
             moved = await session.move(index, destination)
             await self._reply(ctx, f"Moved #{index} to #{destination}." if moved else "Invalid queue positions. Use queue to see current numbers.")
-            if moved:
+            if moved and index != destination and 1 in (index, destination):
                 await self._refresh_controller(ctx.guild.id, force=True)
 
     @commands.hybrid_command(name="shuffle")
@@ -316,10 +367,15 @@ class PlaybackCommands:
         """Shuffle waiting tracks without interrupting the current song."""
         session = await self._control_session(ctx)
         if session is not None:
+            before_queued = session.snapshot().queued
+            before_next = before_queued[0].entry_id if before_queued else None
             shuffled = await session.shuffle_queue()
             await self._reply(ctx, "Waiting tracks shuffled." if shuffled else "Queue at least two waiting tracks first.")
             if shuffled:
-                await self._refresh_controller(ctx.guild.id, force=True)
+                after_queued = session.snapshot().queued
+                after_next = after_queued[0].entry_id if after_queued else None
+                if before_next != after_next:
+                    await self._refresh_controller(ctx.guild.id, force=True)
 
     @commands.hybrid_command(name="repeat")
     @commands.guild_only()
@@ -373,16 +429,9 @@ class PlaybackCommands:
             await self._reply(ctx, "Playback is unavailable here.")
             return
         session = await self.backend.get(ctx.guild.id)
-        setting = self.config.guild(ctx.guild).autoplay_enabled
-        if mode is not None:
-            await setting.set(mode == "on")
-            if mode == "off":
-                task = self._autoplay_tasks.pop(ctx.guild.id, None)
-                if task is not None:
-                    task.cancel()
-        enabled = await setting()
+        enabled = await self._set_autoplay(ctx.guild, mode == "on" if mode is not None else None)
         await self._reply(ctx, f"Autoplay: {'on' if enabled else 'off'}.")
-        if session is not None:
+        if session is not None and mode is not None:
             await self._refresh_controller(ctx.guild.id, force=True)
 
     @commands.hybrid_command(name="playnext")
@@ -413,6 +462,6 @@ class PlaybackCommands:
             "`playnext <link/search>` · `move 5 1` · `shuffle` · `repeat off/track/queue`\n"
             "`volume 0–150` · `seek 1:30` · `replay` · `retry` · `autoplay on/off`\n"
             "`tplaylist` manages TIDAL playlists; `setup` handles provider logins and diagnostics (bot owner). "
-            "`tfilter` and `tinteractive` require Manage Server.\n"
+            "`autoplay`, `tfilter`, and `tinteractive` require Manage Server.\n"
             "Playback controls require the bot's voice channel. Voice disconnects automatically after two idle minutes. "
             "Volume changes may briefly rebuffer. Files are streamed, not permanently downloaded; expired uploads need re-uploading.")

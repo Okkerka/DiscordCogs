@@ -73,7 +73,7 @@ def _copy_track_meta(value: object) -> dict[str, object] | None:
             return None
         if copied["album"] is not None and not isinstance(copied["album"], str):
             return None
-        if isinstance(copied["duration"], bool) or not isinstance(copied["duration"], int):
+        if isinstance(copied["duration"], bool) or not isinstance(copied["duration"], int) or copied["duration"] < 0:
             return None
         if not isinstance(copied["quality"], str):
             return None

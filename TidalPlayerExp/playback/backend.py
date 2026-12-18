@@ -181,7 +181,8 @@ class NativePlaybackBackend:
         try:
             old = self._sessions.get(guild.id)
             if old is not None:
-                await self._dispose(old)
+                if not await self._try_dispose(old):
+                    raise PlaybackUnavailable()
             self._validate(guild, channel)
             if attempt.invalid or guild.voice_client is not None:
                 raise PlaybackUnavailable()
@@ -230,7 +231,8 @@ class NativePlaybackBackend:
             self._empty_since.pop(guild_id, None)
         # Session.close also checks exact voice ownership before disconnecting:
         # disconnecting an old Discord client can disrupt a replacement client.
-        await session.close()
+        if not only_if_idle:
+            await session.close()
         self._retired.discard(session)
 
     async def _try_dispose(self, session: NativePlaybackSession, *, only_if_idle: bool = False) -> bool:
@@ -254,8 +256,7 @@ class NativePlaybackBackend:
 
     async def close_guild(self, guild_id: int, *, only_if_idle: bool = False) -> None:
         """Invalidate connects and close only this guild's owned resources."""
-        running = self._removals.get(guild_id)
-        if running is not None:
+        while (running := self._removals.get(guild_id)) is not None:
             await self._join_removal(guild_id, running[0])
             if only_if_idle or not running[1]:
                 # The joined removal is at least as strict as this request.
@@ -264,6 +265,8 @@ class NativePlaybackBackend:
             # became active again; a full shutdown must close what it left.
         attempt = self._pending.get(guild_id)
         if attempt is not None:
+            if only_if_idle:
+                return
             self._invalidate(attempt)
         removal = asyncio.create_task(self._close_guild(guild_id, attempt, only_if_idle))
         self._removals[guild_id] = (removal, only_if_idle)

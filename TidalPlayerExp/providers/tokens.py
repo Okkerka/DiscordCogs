@@ -22,11 +22,14 @@ class TokenSnapshot:
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> "TokenSnapshot | None":
         try:
+            raw_expiry = data["expiry_time"]
+            if isinstance(raw_expiry, bool):
+                return None
             snapshot = cls(
                 token_type=data["token_type"],
                 access_token=data["access_token"],
                 refresh_token=data["refresh_token"],
-                expiry_time=int(data["expiry_time"]),
+                expiry_time=int(raw_expiry),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -41,6 +44,8 @@ class TokenSnapshot:
             and bool(self.token_type.strip())
             and bool(self.access_token.strip())
             and bool(self.refresh_token.strip())
+            and isinstance(self.expiry_time, int)
+            and not isinstance(self.expiry_time, bool)
             and self.expiry_time > 0
         )
 

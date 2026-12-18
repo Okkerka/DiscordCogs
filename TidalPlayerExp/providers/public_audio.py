@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import math
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -19,6 +19,7 @@ from .youtube_resolver import (
     YouTubeResolver,
     _safe_display,
     _valid_https_url,
+    normalize_duration_seconds,
 )
 
 _KINDS = (SourceKind.SOUNDCLOUD, SourceKind.BANDCAMP)
@@ -39,19 +40,7 @@ def _optional(value: object) -> object:
     return None if value is None or value == "NA" else value
 
 
-def _duration(value: object) -> int | None:
-    value = _optional(value)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (float, int)) or value < 0:
-        raise ValueError("Invalid duration")
-    try:
-        finite = math.isfinite(value)
-    except OverflowError:
-        raise ValueError("Invalid duration") from None
-    if not finite:
-        raise ValueError("Invalid duration")
-    return max(1, int(value)) if value else None
+_duration = normalize_duration_seconds
 
 
 def _public(payload: Mapping[str, object], *, shared: bool = False) -> None:
@@ -91,10 +80,11 @@ class PublicAudioResolver:
     ) -> bytes:
         output = None
         try:
-            root = self._worker._resolved_dependency_root()
-            # These extractors do not use a JS engine, so the child runs with
-            # the JavaScript runtime disabled.
-            args = self._worker._common_args(None, root)
+            root = await self._worker.resolve_dependency_root()
+            args = self._worker.common_args(None, root)
+        except Exception:  # noqa: BLE001 - dependency validation errors are transient unavailability
+            raise PlaybackUnavailable() from None
+        try:
             extractor = "^soundcloud$" if kind is SourceKind.SOUNDCLOUD else "^Bandcamp$"
             if limit is not None:
                 extractor += ",^soundcloud:set$" if kind is SourceKind.SOUNDCLOUD else ",^Bandcamp:album$"
@@ -106,9 +96,9 @@ class PublicAudioResolver:
             if media:
                 args += ["--format", "bestaudio[acodec!=none][vcodec=none]"]
             args += ["--print", _SOURCE_TEMPLATE if media else _METADATA_TEMPLATE, url]
-            output = await self._worker._run_child(
+            output = await self._worker.run_child(
                 args, deadline=45.0 if limit is not None else 30.0,
-                ceiling=limit * 4096 if limit is not None else 16 * 1024,
+                ceiling=max(16 * 1024, limit * 4096) if limit is not None else 16 * 1024,
                 batch=limit is not None,
             )
         except PlaybackUnavailable:
@@ -141,7 +131,7 @@ class PublicAudioResolver:
             # SoundCloud sets expose URL-transparent entries without track titles.
             # Keep imports flat; the public slug is an honest display fallback.
             title = urlsplit(url).path.rsplit("/", 1)[-1].replace("-", " ").replace("_", " ")
-        if not isinstance(title, str) or title.strip().casefold() in {"na", "[private track]", "[deleted track]"}:
+        if not isinstance(title, str) or title.strip().casefold() in {"[private track]", "[deleted track]"}:
             raise ValueError("Invalid metadata")
         artist = _optional(payload.get("artist")) or _optional(payload.get("uploader"))
         if artist is None:
@@ -155,17 +145,26 @@ class PublicAudioResolver:
         thumbnail = _optional(payload.get("thumbnail"))
 
         def display(value: str, limit: int) -> str:
-            # A provider must not echo a credential into public text fields.
-            return _safe_display(value.replace(secret_token, "[redacted]") if secret_token else value, limit)
+            # Normalize before redacting so fullwidth/compatibility forms cannot bypass.
+            cleaned = unicodedata.normalize("NFKC", value)
+            if secret_token:
+                cleaned = cleaned.replace(secret_token, "[redacted]")
+            rendered = _safe_display(cleaned, limit)
+            return rendered.replace(secret_token, "[redacted]") if secret_token else rendered
 
-        if secret_token and isinstance(thumbnail, str) and secret_token in thumbnail:
-            thumbnail = None
+        safe_image: str | None = None
+        if isinstance(thumbnail, str) and thumbnail:
+            if not (secret_token and secret_token in unicodedata.normalize("NFKC", thumbnail)):
+                try:
+                    safe_image = _valid_https_url(thumbnail, limit=2048)
+                except ValueError:
+                    safe_image = None
         meta: TrackMeta = {
             "title": display(title, 200), "artist": display(artist, 100),
             "album": display(album, 200) if album else None,
             "duration": _duration(payload.get("duration")) or 0,
             "quality": "Shared audio" if secret_token else "Public audio", "audio_resolution": None, "track_id": None,
-            "image": _valid_https_url(thumbnail, limit=2048) if thumbnail else None,
+            "image": safe_image,
             "share_url": None if secret_token else url, "source": kind.value,
         }
         return PublicAudioMetadata(SourceReference(kind, url, secret_token=secret_token), meta)
@@ -176,6 +175,12 @@ class PublicAudioResolver:
             return f"{reference.identifier}/{reference.secret_token}"
         return reference.identifier
 
+    @staticmethod
+    def metadata_from_mapping(
+        payload: object, kind: SourceKind, *, flat: bool = False, secret_token: str | None = None,
+    ) -> PublicAudioMetadata:
+        return PublicAudioResolver._metadata(payload, kind, flat=flat, secret_token=secret_token)
+
     async def fetch_metadata(self, reference: SourceReference) -> PublicAudioMetadata:
         """Read display data without retaining or queueing a signed media URL."""
         self._reference(reference)
@@ -183,9 +188,13 @@ class PublicAudioResolver:
         result = None
         try:
             result = self._metadata(
-                self._worker._parse_document(output), reference.kind, secret_token=reference.secret_token,
+                self._worker.parse_document(output), reference.kind, secret_token=reference.secret_token,
             )
-            if result.reference != reference:
+            if (
+                result.reference.kind is not reference.kind
+                or result.reference.identifier.casefold() != reference.identifier.casefold()
+                or result.reference.secret_token != reference.secret_token
+            ):
                 result = None
         except Exception:  # noqa: BLE001 - metadata is an untrusted provider response
             result = None
@@ -199,7 +208,7 @@ class PublicAudioResolver:
         output = await self._extract(self._request_url(reference), reference.kind, media=True)
         result = None
         try:
-            payload = self._worker._parse_document(output)
+            payload = self._worker.parse_document(output)
             if not isinstance(payload, dict):
                 raise TypeError("Invalid source")
             _public(payload, shared=reference.kind is SourceKind.SOUNDCLOUD and reference.secret_token is not None)
@@ -209,7 +218,11 @@ class PublicAudioResolver:
             provider, content_type, url, returned_token = parse_public_audio_url(raw_url)
             if returned_token is not None and returned_token != reference.secret_token:
                 raise ValueError("Unexpected SoundCloud share token")
-            if provider != reference.kind.value or content_type != "track" or url != reference.identifier:
+            if (
+                provider != reference.kind.value
+                or content_type != "track"
+                or url.casefold() != reference.identifier.casefold()
+            ):
                 raise ValueError("Unexpected public audio source")
             format_id = payload.get("format_id")
             if not isinstance(format_id, str) or "preview" in format_id.casefold():
@@ -217,7 +230,7 @@ class PublicAudioResolver:
             payload["duration"] = _duration(payload.get("duration"))
             # Public audio CDNs are provider-owned but not YouTube-owned, so the
             # YouTube media allowlist cannot apply here.
-            result = self._worker._source_from_mapping(payload, validator=_valid_https_url)
+            result = self._worker.source_from_mapping(payload, validator=_valid_https_url)
         except Exception:  # noqa: BLE001 - never retain media URL-bearing exception context
             result = None
         if result is None:

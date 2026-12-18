@@ -5,17 +5,17 @@ from typing import Any
 
 import discord
 
-__all__ = ["safe_defer"]
+__all__ = ["safe_defer", "safe_followup", "safe_send_response"]
+
+
+def _already_acknowledged(error: BaseException) -> bool:
+    return isinstance(error, discord.InteractionResponded) or (
+        isinstance(error, discord.HTTPException) and getattr(error, "code", None) == 40060
+    )
 
 
 async def safe_defer(interaction: discord.Interaction, **kwargs: Any) -> bool:
-    """Acknowledge an interaction; return False when its token is already gone.
-
-    Component and modal callbacks have no error reply to fall back on, so a
-    10062 (``discord.NotFound``) must abort the callback quietly instead of
-    surfacing as an unhandled view exception. The command-side equivalent is
-    ``commands.PlaybackCommands._defer``.
-    """
+    """Acknowledge an interaction; return False when its token is already gone."""
     response = getattr(interaction, "response", None)
     if response is None:
         return True
@@ -25,7 +25,6 @@ async def safe_defer(interaction: discord.Interaction, **kwargs: Any) -> bool:
             if is_done():
                 return True
         except Exception:
-            # A foreign response object must not block acknowledging.
             pass
     defer = getattr(response, "defer", None)
     if defer is None:
@@ -34,4 +33,48 @@ async def safe_defer(interaction: discord.Interaction, **kwargs: Any) -> bool:
         await defer(**kwargs)
     except discord.NotFound:
         return False
+    except (discord.InteractionResponded, discord.HTTPException) as error:
+        if _already_acknowledged(error):
+            return True
+        return False
     return True
+
+
+async def safe_send_response(interaction: discord.Interaction, *args: Any, **kwargs: Any) -> bool:
+    """Send an initial interaction response, absorbing stale tokens and HTTP errors."""
+    response = getattr(interaction, "response", None)
+    if response is None:
+        return False
+    is_done = getattr(response, "is_done", None)
+    if callable(is_done):
+        try:
+            if is_done():
+                return await safe_followup(interaction, *args, **kwargs) is not None
+        except Exception:
+            pass
+    send_message = getattr(response, "send_message", None)
+    if send_message is None:
+        return False
+    try:
+        await send_message(*args, **kwargs)
+    except (discord.NotFound, discord.InteractionResponded, discord.HTTPException):
+        return False
+    return True
+
+
+async def safe_followup(interaction: discord.Interaction, *args: Any, **kwargs: Any) -> Any | None:
+    """Send a followup message safely, stopping any attached view on failure."""
+    followup = getattr(interaction, "followup", None)
+    send = getattr(followup, "send", None) if followup is not None else None
+    if send is None:
+        view = kwargs.get("view")
+        if view is not None and hasattr(view, "stop"):
+            view.stop()
+        return None
+    try:
+        return await send(*args, **kwargs)
+    except (discord.NotFound, discord.HTTPException):
+        view = kwargs.get("view")
+        if view is not None and hasattr(view, "stop"):
+            view.stop()
+        return None

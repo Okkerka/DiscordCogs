@@ -74,13 +74,17 @@ class QueueView(discord.ui.LayoutView):
         seconds = 0.0
         unknown = 0
         for entry in self.snapshot.queued:
-            duration = entry.meta["duration"]
-            seconds += max(0, duration)
-            unknown += duration <= 0
+            duration = entry.meta.get("duration")
+            if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
+                unknown += 1
+            else:
+                seconds += duration
         if self.snapshot.current is not None:
-            duration = self.snapshot.current.meta["duration"]
-            seconds += max(0, duration - self.snapshot.position)
-            unknown += duration <= 0
+            duration = self.snapshot.current.meta.get("duration")
+            if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
+                unknown += 1
+            else:
+                seconds += max(0, duration - self.snapshot.position)
         suffix = f" + {unknown} unknown-length" if unknown else ""
         if self.snapshot.repeat != "off":
             suffix += " · Repeat enabled"
@@ -88,8 +92,8 @@ class QueueView(discord.ui.LayoutView):
 
     @staticmethod
     def _track_line(number: int, entry: PlaybackEntry) -> str:
-        title = _display(entry.meta.get("title") or "Unknown track", 120)
-        artist = _display(entry.meta.get("artist") or "Unknown artist", 80)
+        title = _display(entry.meta.get("title"), 120) or "Unknown track"
+        artist = _display(entry.meta.get("artist"), 80) or "Unknown artist"
         duration = _display(display_duration(entry.meta), 24)
         return f"**{number}.** {title} — {artist}\n`{duration}` · Requester: {_requester(entry)}"
 
@@ -101,8 +105,8 @@ class QueueView(discord.ui.LayoutView):
 
         if self.snapshot.current is not None:
             current = self.snapshot.current
-            title = _display(current.meta.get("title") or "Unknown track", 120)
-            artist = _display(current.meta.get("artist") or "Unknown artist", 80)
+            title = _display(current.meta.get("title"), 120) or "Unknown track"
+            artist = _display(current.meta.get("artist"), 80) or "Unknown artist"
             duration = _display(display_duration(current.meta), 24)
             lines.extend((
                 "", "### Now playing", f"**{title}** — {artist}",
@@ -146,6 +150,8 @@ class QueueView(discord.ui.LayoutView):
         self.add_item(container)
 
     async def _load_snapshot(self) -> PlaybackSnapshot:
+        if getattr(self.cog, "_closing", False):
+            return PlaybackSnapshot(None, (), False, None)
         session = await self.cog.backend.get(self.guild_id)
         if session is None:
             return PlaybackSnapshot(None, (), False, None)
@@ -156,8 +162,10 @@ class QueueView(discord.ui.LayoutView):
         if not await safe_defer(interaction):
             return
         async with self._update_lock:
-            if self.is_finished():
+            if self.is_finished() or getattr(self.cog, "_closing", False):
                 return
+            prev_snapshot = self.snapshot
+            prev_page = self.page
             self.snapshot = await self._load_snapshot()
             self.page = max(0, self.page + page_delta)
             self._build_layout()
@@ -169,8 +177,11 @@ class QueueView(discord.ui.LayoutView):
                 self.message = None
                 self.stop()
             except discord.HTTPException:
-                # Transient failure (429/5xx): keep the panel so the next click
-                # or refresh can retry the edit.
+                # Transient failure (429/5xx): restore previous state so the
+                # next click does not skip a page or display unsent state.
+                self.snapshot = prev_snapshot
+                self.page = prev_page
+                self._build_layout()
                 return
 
     async def _back(self, interaction: discord.Interaction) -> None:

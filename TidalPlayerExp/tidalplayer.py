@@ -6,6 +6,7 @@ Features: Hi-Res Audio, Album Art, Spotify/YT Importing, MixV2, Video URLs,
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import secrets
@@ -13,11 +14,12 @@ import unicodedata
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlsplit
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import aiohttp
 import discord
@@ -46,8 +48,10 @@ from .ui.embeds import (
 from .ui.controller import PlayerControllerView
 from .ui.notice import skip_notice, stop_notice
 from .ui.queue import QueueView
-from .ui.interactions import safe_defer
-from .ui.display import clamp_text, escape_display
+from .ui.interactions import safe_defer, safe_followup, safe_send_response
+from .ui.display import clamp_text, escape_display, safe_display_url
+from .ui.spotify_login import SPOTIFY_LOGIN_TTL, SpotifyCallbackModal, SpotifyLoginError, SpotifyLoginView
+from .ui.track_select import TrackSelectView
 from .playback.errors import PlaybackUnavailable, SourceResolutionError
 from .playback.interfaces import PlaybackSession
 from .playback.requests import current_request, playback_request, request_is_cancelled
@@ -61,12 +65,35 @@ from .providers.public_audio import PublicAudioResolver
 from .providers.attachments import AttachmentResolver
 from .providers.search import search_provider
 from .providers.youtube_resolver import YouTubeResolver, YouTubeVideoMetadata, _deno_path, parse_youtube_api_duration
+from .providers.tidal_handler import (
+    API_SEMAPHORE_LIMIT,
+    DEVICE_LOGIN_POLL_INTERVAL,
+    DEVICE_LOGIN_TIMEOUT,
+    FORCED_REFRESH_GRACE,
+    LOGIN_CACHE_TTL,
+    LOGIN_CHECK_RETRIES,
+    LOGIN_CHECK_TIMEOUT,
+    MAX_ITEMS,
+    PAGINATION_LIMIT,
+    RATELIMIT_BACKOFF_BASE,
+    RATELIMIT_BACKOFF_MAX,
+    RATELIMIT_MAX_RETRIES,
+    TIDAL_EXECUTOR_WORKERS,
+    TidalHandler,
+    _CACHE_CAPS,
+    await_detached as _await_detached,
+    discard_task_exception as _discard_task_exception,
+    is_tidal_track as _is_tidal_track,
+    log_provider_failure as _log_provider_failure,
+)
 from .providers.tokens import TokenRepository, TokenService, TokenSnapshot
 from .providers.urls import MalformedProviderURL, ProviderKind, ProviderURL, parse_provider_url
 
 logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 
 _CACHE_MISS = object()
+_ACTIVE_BATCH_CANCEL: ContextVar[asyncio.Event | None] = ContextVar("active_batch_cancel", default=None)
+_ORIGINAL_TIDAL_RUN_BLOCKING = TidalHandler._run_blocking
 
 
 
@@ -102,37 +129,9 @@ log = logging.getLogger("red.tidalplayerexp")
 
 __red_end_user_data_statement__ = (
     "This cog stores Tidal and Spotify OAuth credentials globally for the bot owner. "
-    "Queue requester IDs and signed Discord attachment URLs are temporarily held in memory. "
-    "They are cleared on cog unload; attachment URLs also have bounded expiry. No songs are saved to disk."
+    "Queue requester IDs, SoundCloud private share tokens, and signed Discord attachment URLs are temporarily held in memory. "
+    "They are cleared on track end or cog unload; attachment URLs also have bounded expiry. No songs are saved to disk."
 )
-
-
-def _log_provider_failure(provider: str, operation: str, error: BaseException) -> None:
-    """Log provider failures without formatting credential-bearing exception text."""
-    log.warning("%s %s failed (%s)", provider, operation, type(error).__name__)
-
-
-def _discard_task_exception(task: asyncio.Task[Any]) -> None:
-    """Consume a task's terminal exception so asyncio never logs it unobserved."""
-    if not task.cancelled():
-        task.exception()
-
-
-async def _await_detached(
-    future: "asyncio.Future[Any]", timeout: Optional[float] = None
-) -> Any:
-    """Await ``future`` without cancelling or reporting on its behalf.
-
-    ``asyncio.shield`` installs a late-exception logger on the inner future
-    when its waiter is abandoned (Python 3.14), so a provider error arriving
-    after a timeout or cancellation is written to the loop exception handler
-    even when the owner retrieves it. ``asyncio.wait`` leaves the future
-    running for its owner, whose callbacks stay the only readers.
-    """
-    done, _ = await asyncio.wait((future,), timeout=timeout)
-    if not done:
-        raise asyncio.TimeoutError
-    return future.result()
 
 
 def _base_title(title: Any) -> str:
@@ -165,23 +164,10 @@ async def _delete_message_safe(message: discord.Message) -> None:
     except (discord.HTTPException, discord.Forbidden, discord.NotFound):
         pass
 
-API_SEMAPHORE_LIMIT = 5
-TIDAL_EXECUTOR_WORKERS = 4
 INTERACTIVE_TIMEOUT = 30
 BATCH_UPDATE_INTERVAL = 10
-LOGIN_CACHE_TTL = 300.0
-FORCED_REFRESH_GRACE = 5.0           # Concurrent 401s share one forced token refresh.
 PROGRESS_EDIT_RATELIMIT = 1.5
-LOGIN_CHECK_TIMEOUT = 10.0
-LOGIN_CHECK_RETRIES = 2
-DEVICE_LOGIN_TIMEOUT = 300.0       # Upper bound for the device-code browser flow.
-DEVICE_LOGIN_POLL_INTERVAL = 1.0   # Poll the flow instead of pinning an executor worker.
 COG_LOAD_TIMEOUT = 90.0
-PAGINATION_LIMIT = 100
-MAX_ITEMS = 1000
-RATELIMIT_BACKOFF_BASE = 2.0
-RATELIMIT_BACKOFF_MAX = 30.0
-RATELIMIT_MAX_RETRIES = 4
 TPL_LIST_PAGE_SIZE = 15
 SEARCH_BATCH_SIZE = 8
 CONTROLLER_REFRESH_COOLDOWN = 3.0   # seconds between background-only controller edits
@@ -192,38 +178,20 @@ LASTFM_REQUEST_TIMEOUT = 20.0
 RECENT_TRACK_HISTORY = 50
 SPOTIFY_REDIRECT_URI = "http://127.0.0.1:2402/callback"
 SPOTIFY_OAUTH_SCOPE = "playlist-read-private playlist-read-collaborative"
-SPOTIFY_LOGIN_TTL = 600.0
 YOUTUBE_MATCH_TIMEOUT = 8.0
 PROVIDER_RETRY_COOLDOWN = 60.0  # Lazy re-init backoff after a failed provider build.
 
 
+def _secret_digest(value: object) -> str:
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
+
+
 def _spotify_fingerprint(tokens: "Mapping[str, str]") -> Tuple[str, str, str]:
-    """Identify an applied token set; Red dispatches the merged service dict."""
+    """Identify an applied token set via SHA-256 digests (no raw secrets)."""
     return (
-        str(tokens.get("client_id") or ""),
-        str(tokens.get("client_secret") or ""),
-        str(tokens.get("refresh_token") or ""),
-    )
-
-
-_CACHE_CAPS: Dict[str, int] = {
-    "search": 200,
-    "track": 500,
-    "isrc": 500,
-    "album": 100,
-    "playlist": 100,
-    "mix": 50,
-    "video": 100,
-}
-
-
-def _is_tidal_track(obj: Any) -> bool:
-    if TIDAL_MODELS_AVAILABLE and TidalTrack is not None:
-        return isinstance(obj, TidalTrack)
-    return (
-        hasattr(obj, "id")
-        and hasattr(obj, "duration")
-        and (hasattr(obj, "get_stream") or hasattr(obj, "get_url"))
+        _secret_digest(tokens.get("client_id")),
+        _secret_digest(tokens.get("client_secret")),
+        _secret_digest(tokens.get("refresh_token")),
     )
 
 
@@ -242,946 +210,9 @@ def _spotify_album_item_to_query(item: dict) -> NormalizedCandidate:
         source="spotify")
 
 
-class SpotifyLoginError(ValueError):
-    """A safe, user-facing Spotify OAuth validation error."""
-
-
-class SpotifyCallbackModal(discord.ui.Modal):
-    def __init__(self, cog: "TidalPlayerExp", owner_id: int):
-        super().__init__(title="Complete Spotify login", timeout=SPOTIFY_LOGIN_TTL)
-        self.cog = cog
-        self.owner_id = owner_id
-        self.callback_url = discord.ui.TextInput(
-            label="Redirected URL",
-            placeholder="http://127.0.0.1:2402/callback?code=...&state=...",
-            style=discord.TextStyle.paragraph,
-            required=True,
-            max_length=2000,
-        )
-        self.add_item(self.callback_url)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if (
-            interaction.user.id != self.owner_id
-            or not await self.cog.bot.is_owner(interaction.user)
-        ):
-            await interaction.response.send_message(
-                "Only the bot owner who started this login can complete it.",
-                ephemeral=True,
-            )
-            return
-
-        if not await safe_defer(interaction, ephemeral=True, thinking=True):
-            return
-        try:
-            await self.cog._complete_spotify_login(
-                self.owner_id,
-                str(self.callback_url.value),
-            )
-        except SpotifyLoginError as error:
-            await interaction.edit_original_response(embed=_error_embed(str(error)))
-        except Exception as error:
-            _log_provider_failure("Spotify", "OAuth completion", error)
-            await interaction.edit_original_response(
-                embed=_error_embed("Spotify authentication failed. Start the login again.")
-            )
-        else:
-            await interaction.edit_original_response(
-                embed=_success_embed("Spotify authentication successful!")
-            )
-
-
-class SpotifyLoginView(discord.ui.View):
-    def __init__(self, cog: "TidalPlayerExp", owner_id: int, state: str):
-        super().__init__(timeout=SPOTIFY_LOGIN_TTL)
-        self.cog = cog
-        self.owner_id = owner_id
-        self.state = state
-        button = discord.ui.Button(
-            label="Finish Spotify login",
-            style=discord.ButtonStyle.primary,
-            custom_id="tidalplayer:spotify-login:v1",
-        )
-        button.callback = self._open_modal
-        self.add_item(button)
-
-    async def _open_modal(self, interaction: discord.Interaction) -> None:
-        if (
-            interaction.user.id != self.owner_id
-            or not await self.cog.bot.is_owner(interaction.user)
-        ):
-            await interaction.response.send_message(
-                "Only the bot owner who started this login can complete it.",
-                ephemeral=True,
-            )
-            return
-        pending = self.cog._spotify_login_states.get(self.owner_id)
-        if (
-            self.cog._spotify_login_views.get(self.owner_id) is not self
-            or pending is None
-            or pending[0] != self.state
-        ):
-            await interaction.response.send_message(
-                "This Spotify login has expired. Start a new one.",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.send_modal(
-            SpotifyCallbackModal(self.cog, self.owner_id)
-        )
-
-    async def on_timeout(self) -> None:
-        if self.cog._spotify_login_views.get(self.owner_id) is self:
-            self.cog._spotify_login_views.pop(self.owner_id, None)
-            pending = self.cog._spotify_login_states.get(self.owner_id)
-            if pending is not None and pending[0] == self.state:
-                self.cog._spotify_login_states.pop(self.owner_id, None)
-        self.stop()
-
-
-class TrackSelectView(discord.ui.View):
-    def __init__(self, tracks: List[Any], author: discord.User, timeout: float = 30.0):
-        super().__init__(timeout=timeout)
-        self.tracks = tracks[:5]
-        self.author = author
-        self.selected: Optional[Any] = None
-        self._event = asyncio.Event()
-        self._timed_out = False
-
-        for i, track in enumerate(self.tracks):
-            name = getattr(track, "full_name", None) or getattr(track, "name", f"Track {i+1}")
-            artist = getattr(getattr(track, "artist", None), "name", "")
-            raw_label = f"{artist} \u2014 {name}" if artist else name
-            btn = discord.ui.Button(
-                label=clamp_text(str(raw_label), 80),
-                style=discord.ButtonStyle.primary,
-                custom_id=f"track_{i}",
-                row=0,
-            )
-            btn.callback = self._make_track_callback(i)
-            self.add_item(btn)
-
-        cancel_btn = discord.ui.Button(
-            label="Cancel", style=discord.ButtonStyle.danger, custom_id="cancel", row=1
-        )
-        cancel_btn.callback = self._cancel_callback
-        self.add_item(cancel_btn)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("Not your selection.", ephemeral=True)
-            return False
-        return True
-
-    def _disable_all(self) -> None:
-        for child in self.children:
-            if isinstance(child, discord.ui.Button):
-                child.disabled = True
-
-    def _make_track_callback(self, index: int):
-        async def callback(interaction: discord.Interaction) -> None:
-            self.selected = self.tracks[index]
-            self._disable_all()
-            self._event.set()
-            self.stop()
-            await safe_defer(interaction)
-        return callback
-
-    async def _cancel_callback(self, interaction: discord.Interaction) -> None:
-        self.selected = None
-        self._disable_all()
-        self._event.set()
-        self.stop()
-        await safe_defer(interaction)
-
-    async def wait_for_selection(self) -> Optional[Any]:
-        try:
-            await asyncio.wait_for(self._event.wait(), timeout=self.timeout)
-        except asyncio.TimeoutError:
-            self._timed_out = True
-        return self.selected
-
-    async def on_timeout(self) -> None:
-        self._timed_out = True
-        self._event.set()
-
-
-class TidalHandler:
-    __slots__ = (
-        "bot", "tokens", "session", "_refresh_task", "api_semaphore",
-        "_login_cache", "_login_cache_time", "_last_forced_refresh",
-        "_cache", "_inflight", "_refresh_lock", "_executor",
-        "_executor_slots",
-    )
-
-    def __init__(self, bot: Red, tokens: TokenService):
-        self.bot = bot
-        self.tokens = tokens
-        self.session: Optional[Any] = tidalapi.Session() if TIDALAPI_AVAILABLE else None
-        self._refresh_task: Optional[asyncio.Task] = None
-        self.api_semaphore = asyncio.Semaphore(API_SEMAPHORE_LIMIT)
-        self._login_cache: Optional[bool] = None
-        self._last_forced_refresh = 0.0
-        self._login_cache_time: float = 0.0
-        self._cache: Dict[str, OrderedDict] = {}
-        self._inflight: Dict[Tuple[str, str], asyncio.Task[Any]] = {}
-        self._refresh_lock = asyncio.Lock()
-        self._executor = ThreadPoolExecutor(
-            max_workers=TIDAL_EXECUTOR_WORKERS, thread_name_prefix="tidal_io"
-        )
-        # A timed-out run_in_executor call keeps its worker running. Retain the
-        # slot until it really finishes so retries cannot build an unbounded
-        # executor backlog during a provider outage.
-        self._executor_slots = asyncio.BoundedSemaphore(TIDAL_EXECUTOR_WORKERS)
-
-    def _get_cached(self, category: str, key: str) -> Any:
-        bucket = self._cache.get(category)
-        if bucket is None:
-            return _CACHE_MISS
-        entry = bucket.get(key)
-        if entry is None:
-            return _CACHE_MISS
-        value, expiry = entry
-        now = asyncio.get_running_loop().time()
-        if now > expiry:
-            del bucket[key]
-            return _CACHE_MISS
-        bucket.move_to_end(key)
-        return value
-
-    def _set_cached(self, category: str, key: str, value: Any, ttl: float) -> None:
-        if category not in self._cache:
-            self._cache[category] = OrderedDict()
-        bucket = self._cache[category]
-        cap = _CACHE_CAPS.get(category, 200)
-        if key in bucket:
-            bucket.move_to_end(key)
-        else:
-            if len(bucket) >= cap:
-                bucket.popitem(last=False)
-        now = asyncio.get_running_loop().time()
-        bucket[key] = (value, now + ttl)
-
-    async def _coalesce(
-        self,
-        category: str,
-        key: str,
-        operation: Callable[[], Awaitable[Any]],
-    ) -> Any:
-        """Share one in-flight provider request between equivalent callers."""
-        inflight_key = (category, key)
-        task = self._inflight.get(inflight_key)
-        if task is None:
-            task = asyncio.create_task(operation(), name=f"tidalplayer-{category}")
-            self._inflight[inflight_key] = task
-
-            def _cleanup(completed: asyncio.Task[Any]) -> None:
-                if self._inflight.get(inflight_key) is completed:
-                    self._inflight.pop(inflight_key, None)
-                # All waiters may have left; never leak an unobserved provider
-                # exception (which can contain credentials) to asyncio's logger.
-                if not completed.cancelled():
-                    completed.exception()
-
-            task.add_done_callback(_cleanup)
-        # Do not let cancellation of one Discord command cancel the shared
-        # request, and do not let an abandoned shield report its late error.
-        return await _await_detached(task)
-
-    async def _run_blocking(self, func: Callable[[], Any], timeout: float = 10.0) -> Any:
-        if timeout <= 0:
-            raise asyncio.TimeoutError
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        await asyncio.wait_for(self._executor_slots.acquire(), timeout=timeout)
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            self._executor_slots.release()
-            raise asyncio.TimeoutError
-        try:
-            future = loop.run_in_executor(self._executor, func)
-        except BaseException:
-            self._executor_slots.release()
-            raise
-
-        def _completed(completed: asyncio.Future[Any]) -> None:
-            self._executor_slots.release()
-            if not completed.cancelled():
-                completed.exception()
-
-        future.add_done_callback(_completed)
-        # Detaching is deliberate: cancelling the waiter must not falsely free
-        # a worker while its synchronous provider request is still running.
-        return await _await_detached(future, timeout=remaining)
-
-    async def _await_device_login(self, future: Any, login_url: Any) -> None:
-        """Wait for tidalapi's device-code future without pinning an executor worker.
-
-        ``session.login_oauth`` returns a ``concurrent.futures.Future`` that only
-        resolves once the owner approves the device in a browser. Waiting on it
-        through ``_run_blocking`` would hold a pool worker (and its slot) for the
-        whole window, so poll the future from the event loop instead.
-        """
-        expires_in = getattr(login_url, "expires_in", None)
-        budget = float(expires_in) if isinstance(expires_in, (int, float)) and expires_in > 0 else DEVICE_LOGIN_TIMEOUT
-        deadline = asyncio.get_running_loop().time() + min(budget, DEVICE_LOGIN_TIMEOUT)
-        while not future.done():
-            if asyncio.get_running_loop().time() >= deadline:
-                raise asyncio.TimeoutError
-            await asyncio.sleep(DEVICE_LOGIN_POLL_INTERVAL)
-        future.result()
-
-    async def _run_with_backoff(
-        self,
-        func: Callable[[], Any],
-        timeout: float = 10.0,
-        *,
-        semaphore: Optional[asyncio.Semaphore] = None,
-    ) -> Any:
-        delay = RATELIMIT_BACKOFF_BASE
-        last_exc: Optional[Exception] = None
-        for attempt in range(RATELIMIT_MAX_RETRIES):
-            try:
-                if semaphore is None:
-                    return await self._run_blocking(func, timeout=timeout)
-                async with semaphore:
-                    return await self._run_blocking(func, timeout=timeout)
-            except Exception as e:
-                last_exc = e
-                status = getattr(e, "status", None) or getattr(e, "status_code", None)
-                if status is None and hasattr(e, "response") and e.response is not None:
-                    status = getattr(e.response, "status_code", None)
-                # Structured status only: provider messages can contain IDs and
-                # durations, so a substring match false-positives on "401".
-                is_unauthorized = status == 401
-                if is_unauthorized:
-                    log.warning("Encountered 401 Unauthorized from Tidal API. Attempting token refresh...")
-                    refreshed = await self.refresh_tokens(force=True)
-                    if refreshed:
-                        log.info("Token refresh succeeded after 401, retrying...")
-                        continue
-                    else:
-                        log.error("Token refresh failed after 401. Session is invalid.")
-                        raise
-                exc_type = type(e).__name__.lower()
-                is_ratelimit = (
-                    status == 429
-                    or "toomanyrequests" in exc_type or "ratelimit" in exc_type
-                )
-                if not is_ratelimit and status is None:
-                    # Only fall back to message text when the provider exposed
-                    # no status: unrelated errors can contain "429"/"rate limit".
-                    err_str = str(e).lower()
-                    is_ratelimit = (
-                        "429" in err_str or "too many requests" in err_str
-                        or "rate limit" in err_str or "ratelimit" in err_str
-                    )
-                if is_ratelimit and attempt < RATELIMIT_MAX_RETRIES - 1:
-                    wait = min(delay, RATELIMIT_BACKOFF_MAX)
-                    log.warning(f"Rate limited by Tidal, retrying in {wait:.1f}s (attempt {attempt + 1})")
-                    await asyncio.sleep(wait)
-                    delay *= 2
-                else:
-                    raise
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("_run_with_backoff exhausted retries with no exception captured")
-
-    def _session_token_snapshot(self, session: Any | None = None) -> TokenSnapshot:
-        """Validate the current session credentials before persisting them."""
-        session = session if session is not None else self.session
-        expiry = session.expiry_time
-        snapshot = TokenSnapshot(
-            token_type=session.token_type,
-            access_token=session.access_token,
-            refresh_token=session.refresh_token,
-            expiry_time=int(_ensure_aware(expiry).timestamp()) if expiry else 0,
-        )
-        if not snapshot.is_complete:
-            raise RuntimeError("Tidal returned an incomplete credential set")
-        return snapshot
-
-    async def initialize(self, creds: Dict[str, Any]) -> None:
-        self._login_cache = False
-        self._login_cache_time = asyncio.get_running_loop().time()
-        session = self.session
-        if not session or not creds.get("access_token"):
-            return
-        try:
-            expiry = (
-                datetime.fromtimestamp(creds["expiry_time"], tz=timezone.utc)
-                if creds.get("expiry_time")
-                else None
-            )
-            # Bind the session now: a logout during the restore must not load
-            # stored credentials into its tokenless replacement.
-            def _load() -> TokenSnapshot:
-                loaded = session.load_oauth_session(
-                    creds["token_type"], creds["access_token"], creds["refresh_token"], expiry
-                )
-                if not loaded:
-                    raise RuntimeError("Tidal rejected the stored session")
-                return self._session_token_snapshot(session)
-
-            snapshot = await self._run_blocking(_load, timeout=15.0)
-            # The restore runs outside the refresh lock, so a logout may have
-            # completed meanwhile. Its cleared state wins: never resurrect
-            # credentials, and never mark the detached session logged in.
-            async with self._refresh_lock:
-                if self.session is not session:
-                    _log_provider_failure("Tidal", "session restore", RuntimeError("session replaced"))
-                    self.invalidate_login_cache()
-                    return
-                # tidalapi can refresh expired credentials while loading the session.
-                if snapshot != TokenSnapshot.from_mapping(creds):
-                    await self.tokens.replace(snapshot)
-                self._login_cache = True
-                self._login_cache_time = asyncio.get_running_loop().time()
-                log.info("Tidal session loaded successfully")
-        except asyncio.TimeoutError:
-            log.warning("Timed out loading Tidal session from stored credentials")
-            # Never cache a negative nobody observed: the stored token may be
-            # fine and a stale False would reject every command for the TTL.
-            self.invalidate_login_cache()
-        except Exception as error:
-            _log_provider_failure("Tidal", "session restore", error)
-            self.invalidate_login_cache()
-
-    async def refresh_tokens(self, *, force: bool = False) -> bool:
-        """Refresh expiring credentials, or force renewal after an API rejection."""
-        if not self.session:
-            return False
-        async with self._refresh_lock:
-            now = asyncio.get_running_loop().time()
-            if force and self._last_forced_refresh and now - self._last_forced_refresh < FORCED_REFRESH_GRACE:
-                # A sibling request already renewed these credentials; never
-                # run one provider refresh per concurrent 401.
-                return True
-            if not force:
-                try:
-                    expiry_time = self.session.expiry_time
-                    if expiry_time:
-                        expiry_aware = _ensure_aware(expiry_time)
-                        if _utc_now() + timedelta(hours=2) <= expiry_aware:
-                            return True
-                except Exception:
-                    pass
-            self._login_cache = False
-            self._login_cache_time = asyncio.get_running_loop().time()
-            log.info("Refreshing Tidal tokens...")
-            try:
-                refresh_method = getattr(self.session, "token_refresh", None)
-                if not callable(refresh_method):
-                    log.error("Installed tidalapi session does not expose token refresh support")
-                    # Not an observed logout either; fail soft like any other
-                    # refresh failure instead of banking the pre-swap marker.
-                    self.invalidate_login_cache()
-                    return False
-
-                def _refresh() -> TokenSnapshot:
-                    refresh_token = self.session.refresh_token
-                    if not isinstance(refresh_token, str) or not refresh_token.strip():
-                        raise RuntimeError("Tidal session has no refresh token")
-                    if not refresh_method(refresh_token):
-                        raise RuntimeError("Tidal rejected the token refresh")
-                    return self._session_token_snapshot()
-
-                snapshot = await self._run_blocking(_refresh, timeout=15.0)
-                await self.tokens.replace(snapshot)
-                self._login_cache = True
-                self._login_cache_time = asyncio.get_running_loop().time()
-                self._last_forced_refresh = self._login_cache_time
-                log.info("Tidal tokens refreshed successfully")
-                return True
-            except Exception as error:
-                _log_provider_failure("Tidal", "token refresh", error)
-                # A failed refresh is not an observed logout: banking False
-                # would answer "Not authenticated" from cache for the whole
-                # TTL after one transient provider blip. Fail soft instead.
-                self.invalidate_login_cache()
-                return False
-
-    def start_refresh_loop(self) -> None:
-        if self._refresh_task:
-            self._refresh_task.cancel()
-        self._refresh_task = asyncio.create_task(self._auto_refresh_tokens())
-        # The loop is replaced/cancelled during unload; consume its terminal
-        # exception so a failure never surfaces as "Task exception was never
-        # retrieved" on the event loop.
-        self._refresh_task.add_done_callback(_discard_task_exception)
-
-    async def unload(self) -> None:
-        tasks = set(self._inflight.values())
-        if self._refresh_task is not None:
-            tasks.add(self._refresh_task)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._inflight.clear()
-        self._refresh_task = None
-        # Queued jobs hold provider sessions and would run after the cog is
-        # gone; only in-flight work is allowed to finish.
-        self._executor.shutdown(wait=False, cancel_futures=True)
-
-    async def logout(self) -> None:
-        """Atomically clear persisted and in-memory OAuth state."""
-        async with self._refresh_lock:
-            await self.tokens.logout()
-            self._login_cache = False
-            self._login_cache_time = asyncio.get_running_loop().time()
-            self._last_forced_refresh = 0.0
-            self._cache.clear()
-            tasks = list(self._inflight.values())
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                # Drain like unload(): _coalesce awaits a shield, so a cancelled
-                # shared task would re-raise into unrelated command waiters.
-                await asyncio.gather(*tasks, return_exceptions=True)
-            self._inflight.clear()
-            self.session = tidalapi.Session() if TIDALAPI_AVAILABLE else None
-
-    def invalidate_login_cache(self) -> None:
-        self._login_cache = None
-        self._login_cache_time = 0.0
-
-    async def is_logged_in(self) -> bool:
-        session = self.session
-        if not session:
-            return False
-        now = asyncio.get_running_loop().time()
-        if self._login_cache is not None and (now - self._login_cache_time) < LOGIN_CACHE_TTL:
-            return self._login_cache
-        for attempt in range(LOGIN_CHECK_RETRIES):
-            if session is not self.session:
-                return False
-            try:
-                result = bool(await self._run_blocking(session.check_login, timeout=LOGIN_CHECK_TIMEOUT))
-                # Logout replaces the session, but cannot interrupt its SDK
-                # worker. A late result must not authenticate the new session.
-                if session is not self.session:
-                    return False
-                self._login_cache = result
-                self._login_cache_time = asyncio.get_running_loop().time()
-                return result
-            except asyncio.TimeoutError:
-                if session is not self.session:
-                    return False
-                log.warning(f"Timed out checking Tidal login (attempt {attempt + 1}/{LOGIN_CHECK_RETRIES})")
-                if attempt < LOGIN_CHECK_RETRIES - 1:
-                    await asyncio.sleep(2)
-            except Exception as error:
-                if session is not self.session:
-                    return False
-                # A transport error is not a login result. Caching it would
-                # block playback for the whole cache window, so drop the
-                # cached answer and let the next call try again.
-                log.warning("Could not check the Tidal login state (%s)", type(error).__name__)
-                self.invalidate_login_cache()
-                return False
-        # Every attempt timed out: this call never observed a login, so a stale
-        # cached True must not answer for it.
-        return False
-
-    async def _auto_refresh_tokens(self) -> None:
-        await self.bot.wait_until_ready()
-        while True:
-            sleep_secs = 3600
-            try:
-                if await self.is_logged_in():
-                    expiry_time = self.session.expiry_time
-                    if expiry_time:
-                        expiry_aware = _ensure_aware(expiry_time)
-                        until_expiry = (expiry_aware - _utc_now()).total_seconds()
-                        sleep_secs = max(60, until_expiry - 7200)
-            except Exception:
-                pass
-            await asyncio.sleep(sleep_secs)
-            try:
-                if not await self.is_logged_in():
-                    continue
-                expiry_time = self.session.expiry_time
-                if not expiry_time:
-                    continue
-                expiry_aware = _ensure_aware(expiry_time)
-                if _utc_now() + timedelta(hours=2) <= expiry_aware:
-                    continue
-                await self.refresh_tokens()
-            except Exception as error:
-                _log_provider_failure("Tidal", "automatic token refresh", error)
-
-    async def search(self, query: str, filter_remixes: bool = False) -> List[Any]:
-        if not self.session:
-            return []
-        normalized_query = normalize_identity_text(query) or " ".join(query.casefold().split())
-        cache_key = f"{normalized_query}:{filter_remixes}"
-        cached = self._get_cached("search", cache_key)
-        if cached is not _CACHE_MISS:
-            return cached
-
-        return await self._coalesce(
-            "search",
-            cache_key,
-            # The provider is queried with the same normalized text the cache
-            # key promises, so a key hit can never answer for a different
-            # literal query.
-            lambda: self._search_uncached(normalized_query, filter_remixes, cache_key),
-        )
-
-    async def _search_uncached(
-        self, query: str, filter_remixes: bool, cache_key: str,
-    ) -> List[Any]:
-        try:
-            def run_search():
-                if TIDAL_MODELS_AVAILABLE and TidalTrack is not None:
-                    return self.session.search(query, models=[TidalTrack])
-                return self.session.search(query)
-            # Acquire per attempt: a retry backoff must not pin one of the five
-            # provider slots across the whole retry window.
-            result = await self._run_with_backoff(
-                run_search, timeout=10.0, semaphore=self.api_semaphore,
-            )
-            tracks = self._extract_tracks(result)
-            filtered = self._filter_tracks(tracks) if filter_remixes else tracks
-            # Empty pages are cached as well: the filter flag is part of the
-            # cache key, so toggling it re-queries while an unchanged
-            # setting reuses the provider's answer. A miss is much cheaper to
-            # re-hit than a result (transient regional rights and catalog
-            # blips), so it gets the short ISRC-style negative TTL instead of
-            # pinning an empty page for ten minutes.
-            self._set_cached("search", cache_key, filtered, 600.0 if filtered else 30.0)
-            return filtered
-        except asyncio.TimeoutError:
-            log.warning("Tidal catalog search timed out")
-            return []
-        except Exception as error:
-            _log_provider_failure("Tidal", "catalog search", error)
-            return []
-
-    async def get_track_by_isrc(self, isrc: str) -> Optional[Any]:
-        if not self.session:
-            return None
-        cached = self._get_cached("isrc", isrc)
-        if cached is not _CACHE_MISS:
-            return cached
-
-        return await self._coalesce("isrc", isrc, lambda: self._get_track_by_isrc_uncached(isrc))
-
-    async def _get_track_by_isrc_uncached(self, isrc: str) -> Optional[Any]:
-        try:
-            def _fetch():
-                if hasattr(self.session, "get_tracks_by_isrc"):
-                    results = self.session.get_tracks_by_isrc(isrc)
-                    if isinstance(results, (list, tuple)):
-                        return results[0] if results else None
-                return _CACHE_MISS
-            res = await self._run_with_backoff(_fetch, timeout=10.0, semaphore=self.api_semaphore)
-            if res is _CACHE_MISS:
-                return None
-            if res:
-                self._set_cached("isrc", isrc, res, 3600.0)
-            elif res is None:
-                self._set_cached("isrc", isrc, None, 30.0)
-            return res
-        except Exception as error:
-            _log_provider_failure("Tidal", "ISRC lookup", error)
-            return None
-
-    async def get_track(self, track_id: str) -> Optional[Any]:
-        if not self.session:
-            return None
-        cached = self._get_cached("track", track_id)
-        if cached is not _CACHE_MISS:
-            return cached
-
-        return await self._coalesce("track", track_id, lambda: self._get_track_uncached(track_id))
-
-    async def _get_track_uncached(self, track_id: str) -> Optional[Any]:
-        try:
-            res = await self._run_with_backoff(
-                lambda: self.session.track(track_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
-            if res:
-                self._set_cached("track", track_id, res, 3600.0)
-            else:
-                # Negative-cache misses like the ISRC path: a deleted or
-                # region-locked track would otherwise be re-requested by every
-                # import retry.
-                self._set_cached("track", track_id, None, 30.0)
-            return res
-        except asyncio.TimeoutError:
-            log.warning("Tidal track lookup timed out.")
-            return None
-        except Exception as error:
-            _log_provider_failure("Tidal", "track lookup", error)
-            return None
-
-    async def get_video(self, video_id: str) -> Optional[Any]:
-        return await self._coalesce("video", video_id, lambda: self._get_video_uncached(video_id))
-
-    async def _get_video_uncached(self, video_id: str) -> Optional[Any]:
-        if not self.session or not hasattr(self.session, "video"):
-            return None
-        cached = self._get_cached("video", video_id)
-        if cached is not _CACHE_MISS:
-            return cached
-        try:
-            res = await self._run_with_backoff(
-                lambda: self.session.video(video_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
-            if res:
-                self._set_cached("video", video_id, res, 3600.0)
-            return res
-        except Exception as error:
-            _log_provider_failure("Tidal", "video lookup", error)
-            return None
-
-    async def get_album(self, album_id: str) -> Optional[Any]:
-        return await self._coalesce("album", album_id, lambda: self._get_album_uncached(album_id))
-
-    async def _get_album_uncached(self, album_id: str) -> Optional[Any]:
-        if not self.session:
-            return None
-        cached = self._get_cached("album", album_id)
-        if cached is not _CACHE_MISS:
-            return cached
-        try:
-            res = await self._run_with_backoff(
-                lambda: self.session.album(album_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
-            if res:
-                self._set_cached("album", album_id, res, 1800.0)
-            else:
-                self._set_cached("album", album_id, None, 30.0)
-            return res
-        except Exception as error:
-            _log_provider_failure("Tidal", "album lookup", error)
-            return None
-
-    async def get_playlist(self, playlist_id: str) -> Optional[Any]:
-        return await self._coalesce("playlist", playlist_id, lambda: self._get_playlist_uncached(playlist_id))
-
-    async def _get_playlist_uncached(self, playlist_id: str) -> Optional[Any]:
-        if not self.session:
-            return None
-        cached = self._get_cached("playlist", playlist_id)
-        if cached is not _CACHE_MISS:
-            return cached
-        try:
-            res = await self._run_with_backoff(
-                lambda: self.session.playlist(playlist_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
-            if res:
-                self._set_cached("playlist", playlist_id, res, 300.0)
-            else:
-                self._set_cached("playlist", playlist_id, None, 30.0)
-            return res
-        except Exception as error:
-            _log_provider_failure("Tidal", "playlist lookup", error)
-            return None
-
-    async def get_mix(self, mix_id: str) -> Optional[Any]:
-        return await self._coalesce("mix", mix_id, lambda: self._get_mix_uncached(mix_id))
-
-    async def _get_mix_uncached(self, mix_id: str) -> Optional[Any]:
-        if not self.session:
-            return None
-        cached = self._get_cached("mix", mix_id)
-        if cached is not _CACHE_MISS:
-            return cached
-        res = None
-        mix_error: Exception | None = None
-        # The two lookups are tried in order; either way each attempt acquires
-        # its permit alone instead of pinning one across both tries.
-        if hasattr(self.session, "mix_v2"):
-            try:
-                res = await self._run_with_backoff(
-                    lambda: self.session.mix_v2(mix_id), timeout=10.0, semaphore=self.api_semaphore,
-                )
-            except Exception as error:
-                mix_error = error
-        if not res and hasattr(self.session, "mix"):
-            try:
-                res = await self._run_with_backoff(
-                    lambda: self.session.mix(mix_id), timeout=10.0, semaphore=self.api_semaphore,
-                )
-            except Exception as error:
-                mix_error = error
-        if not res and mix_error is not None:
-            _log_provider_failure("Tidal", "mix lookup", mix_error)
-        if res:
-            self._set_cached("mix", mix_id, res, 300.0)
-        return res
-
-    async def get_user_playlists(self) -> List[Any]:
-        if not self.session or not hasattr(self.session, "user"):
-            return []
-        try:
-            def _fetch():
-                user = self.session.user
-                if hasattr(user, "playlists"):
-                    val = user.playlists
-                    return list(val() if callable(val) else val)
-                return []
-            return await self._run_with_backoff(_fetch, timeout=15.0, semaphore=self.api_semaphore)
-        except Exception as error:
-            _log_provider_failure("Tidal", "user playlists lookup", error)
-            return []
-
-    async def get_user_playlist_by_id(self, playlist_id: str) -> Optional[Any]:
-        if not self.session:
-            return None
-        try:
-            pl = await self.get_playlist(playlist_id)
-            if pl is None:
-                return None
-            creator = getattr(pl, "creator", None)
-            session_user = getattr(self.session, "user", None)
-            if creator is None or session_user is None:
-                log.warning("Refusing playlist write: Tidal did not expose playlist ownership metadata")
-                return None
-            creator_id = getattr(creator, "id", None)
-            user_id = getattr(session_user, "id", None)
-            if creator_id is None or user_id is None:
-                log.warning("Refusing playlist write: Tidal returned incomplete ownership metadata")
-                return None
-            if str(creator_id) != str(user_id):
-                return None
-            return pl
-        except Exception as error:
-            _log_provider_failure("Tidal", "playlist ownership lookup", error)
-            return None
-
-    async def create_user_playlist(self, name: str, description: str = "") -> Optional[Any]:
-        if not self.session or not hasattr(self.session, "user"):
-            return None
-        try:
-            def _create():
-                user = self.session.user
-                if hasattr(user, "create_playlist"):
-                    return user.create_playlist(name, description)
-                return None
-            return await self._run_with_backoff(_create, timeout=15.0, semaphore=self.api_semaphore)
-        except Exception as error:
-            _log_provider_failure("Tidal", "playlist creation", error)
-            return None
-
-    async def add_track_to_playlist(self, playlist: Any, track_id: int) -> bool:
-        if not playlist or not hasattr(playlist, "add"):
-            return False
-        try:
-            await self._run_with_backoff(
-                lambda: playlist.add([track_id]), timeout=10.0, semaphore=self.api_semaphore,
-            )
-            return True
-        except Exception as error:
-            _log_provider_failure("Tidal", "playlist track addition", error)
-            return False
-
-    async def remove_track_from_playlist(self, playlist: Any, track_id: int) -> bool:
-        if not playlist or not hasattr(playlist, "remove_by_id"):
-            return False
-        try:
-            await self._run_with_backoff(
-                lambda: playlist.remove_by_id(track_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
-            return True
-        except Exception as error:
-            _log_provider_failure("Tidal", "playlist track removal", error)
-            return False
-
-    async def get_items(self, container: Any) -> List[Any]:
-        if hasattr(container, "items") and callable(container.items):
-            try:
-                return await self._paginate_items(container)
-            except Exception as error:
-                _log_provider_failure("Tidal", "paginated item fetch", error)
-        def _fetch():
-            if hasattr(container, "tracks"):
-                val = container.tracks
-                return list(islice(val() if callable(val) else val, MAX_ITEMS))
-            if hasattr(container, "items"):
-                val = container.items
-                return list(islice(val() if callable(val) else val, MAX_ITEMS))
-            return []
-        try:
-            items = await self._run_with_backoff(_fetch, timeout=30.0, semaphore=self.api_semaphore)
-        except asyncio.TimeoutError:
-            log.error("Timed out extracting items from Tidal container")
-            return []
-        except Exception as error:
-            _log_provider_failure("Tidal", "item extraction", error)
-            return []
-        if len(items) > MAX_ITEMS:
-            log.warning(f"Truncating Tidal container from {len(items)} to {MAX_ITEMS} items")
-        return items[:MAX_ITEMS]
-
-    async def _paginate_items(self, container: Any) -> List[Any]:
-        all_items: List[Any] = []
-        offset = 0
-        _sparse_supported: Optional[bool] = None
-        while len(all_items) < MAX_ITEMS:
-            try:
-                def _fetch(o: int = offset, sparse: Optional[bool] = _sparse_supported) -> _PageResult:
-                    limit = min(PAGINATION_LIMIT, MAX_ITEMS - o)
-                    if sparse is False:
-                        return _PageResult(
-                            items=list(islice(container.items(limit=limit, offset=o), limit)),
-                            sparse_supported=None,
-                        )
-                    try:
-                        result = list(islice(container.items(limit=limit, offset=o, sparse_album=True), limit))
-                        return _PageResult(items=result, sparse_supported=True)
-                    except TypeError:
-                        return _PageResult(
-                            items=list(islice(container.items(limit=limit, offset=o), limit)),
-                            sparse_supported=False,
-                        )
-                # Acquire per attempt: a retry backoff must not hold a permit
-                # across the sleeps between pagination retries.
-                page: _PageResult = await self._run_with_backoff(
-                    _fetch, timeout=25.0, semaphore=self.api_semaphore,
-                )
-            except asyncio.TimeoutError:
-                log.error(f"Pagination timeout at offset {offset}")
-                raise
-            except Exception as error:
-                _log_provider_failure("Tidal", f"pagination at offset {offset}", error)
-                raise
-            if _sparse_supported is None and page.sparse_supported is not None:
-                _sparse_supported = page.sparse_supported
-            if not page.items:
-                break
-            all_items.extend(page.items)
-            if len(page.items) < PAGINATION_LIMIT:
-                break
-            offset += PAGINATION_LIMIT
-        return all_items[:MAX_ITEMS]
-
-    def _extract_tracks(self, result: Any) -> List[Any]:
-        def _page_items(value: Any) -> List[Any]:
-            items = getattr(value, "items", None)
-            # A mapping's ``items`` is a bound method, not a track page.
-            return items if isinstance(items, list) else []
-
-        if (t := getattr(result, "tracks", None)) is not None:
-            return t if isinstance(t, list) else _page_items(t)
-        if isinstance(result, dict):
-            t = result.get("tracks", [])
-            return t if isinstance(t, list) else _page_items(t)
-        return result if isinstance(result, list) else []
-
-    def _filter_tracks(self, tracks: List[Any]) -> List[Any]:
-        if not tracks:
-            return []
-        def haystack(track: Any) -> str:
-            # The version suffix (sped up, slowed, nightcore) lives in the
-            # provider's full_name; matching only name lets variants through.
-            name = getattr(track, "name", "") or ""
-            full_name = getattr(track, "full_name", "") or ""
-            return f"{name} {full_name}" if full_name else name
-        return [t for t in tracks if not FILTER_REGEX.search(haystack(t))]
+# TidalHandler, SpotifyLoginError, SpotifyCallbackModal, SpotifyLoginView, and
+# TrackSelectView live in dedicated modules and are re-exported above for
+# backwards compatibility.
 
 
 class TidalPlayerExp(PlaybackCommands, commands.Cog):
@@ -1199,7 +230,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         "_spotify_auth_manager", "_spotify_refresh_token", "_spotify_fingerprint", "_spotify_retry_after",
         "_spotify_login_states", "_youtube_retry_after", "_youtube_key_fingerprint",
         "_youtube_build_lock",
-        "_spotify_login_views", "_spotify_auth_lock", "_spotify_commit_lock",
+        "_spotify_login_views", "_spotify_commit_lock", "_pending_spotify_token_info",
+        "_admission_generations", "_autoplay_cache", "_queue_views",
+        "_ext_executor", "_ext_executor_slots",
         "runtime", "attachment_resolver",
     )
 
@@ -1223,7 +256,12 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         self.backend = NativePlaybackBackend(bot, resolver, self.source_factory, self)
         self._closing = False
         self._guild_generations: Dict[int, int] = defaultdict(int)
+        self._admission_generations: Dict[int, int] = defaultdict(int)
         self._stop_generations: Dict[int, int] = defaultdict(int)
+        self._autoplay_cache: Dict[int, bool] = {}
+        self._queue_views: WeakSet[QueueView] = WeakSet()
+        self._ext_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tidal_ext_io")
+        self._ext_executor_slots = asyncio.BoundedSemaphore(2)
         self._current_entries: Dict[int, PlaybackEntry] = {}
         self.sp: Optional[Any] = None
         self._spotify_auth_manager: Optional[Any] = None
@@ -1232,8 +270,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         self._spotify_retry_after = 0.0
         self._spotify_login_states: Dict[int, Tuple[str, float]] = {}
         self._spotify_login_views: Dict[int, SpotifyLoginView] = {}
-        self._spotify_auth_lock = asyncio.Lock()
         self._spotify_commit_lock = asyncio.Lock()
+        self._pending_spotify_token_info: dict[str, Any] | None = None
         self.yt: Optional[Any] = None
         self._youtube_retry_after = 0.0
         # Identifies the API key the installed client was built with, and its
@@ -1278,6 +316,33 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
     def _native_deno_path(self) -> str:
         """Find Deno without downloading or changing Downloader's libraries."""
         return self.runtime.locate("deno") or _deno_path()
+
+    async def _run_ext_blocking(self, func: Callable[[], Any], timeout: float = 15.0) -> Any:
+        """Run Spotify/YouTube Data API calls on an isolated executor so Tidal is never starved."""
+        if getattr(self.tidal._run_blocking, "__func__", None) is not _ORIGINAL_TIDAL_RUN_BLOCKING:
+            return await self.tidal._run_blocking(func, timeout=timeout)
+        if timeout <= 0:
+            raise asyncio.TimeoutError
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        await asyncio.wait_for(self._ext_executor_slots.acquire(), timeout=timeout)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            self._ext_executor_slots.release()
+            raise asyncio.TimeoutError
+        try:
+            future = loop.run_in_executor(self._ext_executor, func)
+        except BaseException:
+            self._ext_executor_slots.release()
+            raise
+
+        def _completed(completed: asyncio.Future[Any]) -> None:
+            self._ext_executor_slots.release()
+            if not completed.cancelled():
+                completed.exception()
+
+        future.add_done_callback(_completed)
+        return await _await_detached(future, timeout=remaining)
 
     async def cog_load(self) -> None:
         """Initialize with a deadline and unwind even before Red owns the cog."""
@@ -1365,9 +430,13 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
 
         for guild_id in tuple(self._controller_views):
             self._stop_controller_view(guild_id)
+        for qview in tuple(self._queue_views):
+            qview.stop()
+        self._queue_views.clear()
         if self._persistent_view is not None:
             self._persistent_view.stop()
             self._persistent_view = None
+        self._ext_executor.shutdown(wait=False, cancel_futures=True)
 
         self.sp = None
         self._spotify_auth_manager = None
@@ -1379,8 +448,15 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             view.stop()
         self._spotify_login_views.clear()
         self.yt = None
+        self._youtube_key_fingerprint = None
+        self._youtube_retry_after = 0.0
         self._tasks.clear()
         self._guild_locks.clear()
+        self._controller_locks.clear()
+        self._guild_generations.clear()
+        self._admission_generations.clear()
+        self._stop_generations.clear()
+        self._autoplay_cache.clear()
         self._cancel_events.clear()
         self._autoplay_tasks.clear()
         self._recommendation_tasks.clear()
@@ -1487,8 +563,10 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             previous = self._controller_views.pop(guild_id, None)
             self._controller_views[guild_id] = view
             published = True
-            if previous is not None and getattr(previous, "_cache_key", None) != getattr(
-                view, "_cache_key", None
+            prev_key = getattr(previous, "_cache_key", None) if previous is not None else None
+            new_key = getattr(view, "_cache_key", None)
+            if previous is not None and (
+                (prev_key is not None or new_key is not None) and prev_key != new_key
             ):
                 # Retire the replaced view only when it lives on another
                 # message. Both views use the same custom ids, so stopping a
@@ -1500,51 +578,43 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             if not published:
                 view.stop()
 
-    async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
-        if isinstance(error, commands.CommandOnCooldown):
-            await ctx.send(embed=_error_embed(f"This command is on cooldown. Try again in {error.retry_after:.1f}s."))
-            return
-        if isinstance(error, (commands.MissingPermissions, commands.BotMissingPermissions)):
-            await ctx.send(embed=_error_embed("You do not have permission to run this command."))
-            return
-        feedback_cls = getattr(commands, "UserFeedbackCheckFailure", None)
-        if (
-            isinstance(feedback_cls, type)
-            and feedback_cls is not Exception
-            and isinstance(error, feedback_cls)
-        ):
-            # Red's UserFeedbackCheckFailure carries the message the check wanted
-            # the user to see (e.g. a failed startup); do not mask it.
-            message = getattr(error, "message", None) or str(error) or "You cannot run this command right now."
-            await ctx.send(embed=_error_embed(message))
-            return
-        no_private_cls = getattr(commands, "NoPrivateMessage", None)
+    @staticmethod
+    def _classify_command_error(ns: Any, error: BaseException, label: str | None = None) -> Tuple[str, bool, str]:
+        if isinstance(error, ns.CommandOnCooldown):
+            return f"This command is on cooldown. Try again in {error.retry_after:.1f}s.", False, ""
+        if isinstance(error, ns.BotMissingPermissions):
+            return "I am missing the required permissions to run this command.", False, ""
+        if isinstance(error, ns.MissingPermissions):
+            return "You do not have permission to run this command.", False, ""
+        feedback_cls = getattr(ns, "UserFeedbackCheckFailure", None)
+        if isinstance(feedback_cls, type) and feedback_cls is not Exception and isinstance(error, feedback_cls):
+            return getattr(error, "message", None) or str(error) or "You cannot run this command right now.", False, ""
+        no_private_cls = getattr(ns, "NoPrivateMessage", None)
         if isinstance(no_private_cls, type) and isinstance(error, no_private_cls):
-            await ctx.send(embed=_error_embed("This command cannot be used in direct messages."))
-            return
-        disabled_cls = getattr(commands, "DisabledCommand", None)
+            return "This command cannot be used in direct messages.", False, ""
+        disabled_cls = getattr(ns, "DisabledCommand", None)
         if isinstance(disabled_cls, type) and isinstance(error, disabled_cls):
-            name = getattr(ctx, "command", None)
-            text = f"The command `{name}` is disabled." if name else "That command is disabled."
-            await ctx.send(embed=_error_embed(text))
-            return
-        if isinstance(error, commands.UserInputError):
-            await ctx.send(embed=_error_embed("Invalid argument or missing required value. Check this command's help for the expected values."))
-            return
-        if isinstance(error, commands.CheckFailure):
-            await ctx.send(embed=_error_embed("You cannot run this command right now."))
-            return
-        invoke_error_cls = getattr(commands, "CommandInvokeError", None)
-        if invoke_error_cls is not None and isinstance(invoke_error_cls, type) and isinstance(error, invoke_error_cls):
+            return (f"The command `{label}` is disabled." if label else "That command is disabled."), False, ""
+        user_input_cls = getattr(ns, "UserInputError", None)
+        if isinstance(user_input_cls, type) and isinstance(error, user_input_cls):
+            return "Invalid argument or missing required value. Check this command's help for the expected values.", False, ""
+        if isinstance(error, ns.CheckFailure):
+            return "You cannot run this command right now.", False, ""
+        invoke_error_cls = getattr(ns, "CommandInvokeError", None)
+        if isinstance(invoke_error_cls, type) and isinstance(error, invoke_error_cls):
             original = getattr(error, "original", error)
-            log.error(
-                "Unhandled error in command %s (%s)",
-                ctx.command, type(original).__name__,
-            )
-            await ctx.send(embed=_error_embed("An unexpected error occurred. Please try again later."))
-            return
-        log.error("Unhandled error in command %s (%s)", ctx.command, type(error).__name__)
-        await ctx.send(embed=_error_embed("An unexpected error occurred. Please try again later."))
+            return "An unexpected error occurred. Please try again later.", True, type(original).__name__
+        return "An unexpected error occurred. Please try again later.", True, type(error).__name__
+
+    async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        cmd_name = getattr(ctx, "command", None)
+        msg, should_log, err_type = self._classify_command_error(commands, error, str(cmd_name) if cmd_name else None)
+        if should_log:
+            log.error("Unhandled error in command %s (%s)", cmd_name, err_type)
+        try:
+            await ctx.send(embed=_error_embed(msg))
+        except (discord.HTTPException, discord.Forbidden, discord.NotFound):
+            pass
 
     async def red_delete_data_for_user(self, *, requester: str, user_id: int) -> None:
         """This cog does not persist data tied to Discord user IDs."""
@@ -1564,38 +634,10 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             except (discord.HTTPException, discord.Forbidden, discord.NotFound):
                 pass
 
-        if isinstance(error, app_commands.CommandOnCooldown):
-            await _respond(f"This command is on cooldown. Try again in {error.retry_after:.1f}s.")
-            return
-        if isinstance(error, (app_commands.MissingPermissions, app_commands.BotMissingPermissions)):
-            await _respond("You do not have permission to run this command.")
-            return
-        feedback_cls = getattr(app_commands, "UserFeedbackCheckFailure", None)
-        if (
-            isinstance(feedback_cls, type)
-            and feedback_cls is not Exception
-            and isinstance(error, feedback_cls)
-        ):
-            message = getattr(error, "message", None) or str(error) or "You cannot run this command right now."
-            await _respond(message)
-            return
-        no_private_cls = getattr(app_commands, "NoPrivateMessage", None)
-        if isinstance(no_private_cls, type) and isinstance(error, no_private_cls):
-            await _respond("This command cannot be used in direct messages.")
-            return
-        if isinstance(error, app_commands.CheckFailure):
-            await _respond("You cannot run this command right now.")
-            return
-        if isinstance(error, app_commands.CommandInvokeError):
-            original = getattr(error, "original", error)
-            log.error(
-                "Unhandled error in app command %s (%s)",
-                interaction.command, type(original).__name__,
-            )
-            await _respond("An unexpected error occurred. Please try again later.")
-            return
-        log.error("Unhandled error in app command %s (%s)", interaction.command, type(error).__name__)
-        await _respond("An unexpected error occurred. Please try again later.")
+        msg, should_log, err_type = self._classify_command_error(app_commands, error)
+        if should_log:
+            log.error("Unhandled error in app command %s (%s)", interaction.command, err_type)
+        await _respond(msg)
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
@@ -1604,17 +646,19 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         cancel_event = self._cancel_events.pop(guild_id, None)
         if cancel_event is not None:
             cancel_event.set()
-        self._stop_controller_view(guild_id)
         self._cancel_guild_background_tasks(guild_id)
-        message = self._controller_messages.pop(guild_id, None)
-        self._playback_channels.pop(guild_id, None)
-        self._controller_meta.pop(guild_id, None)
+        async with self._controller_lock(guild_id):
+            self._stop_controller_view(guild_id)
+            message = self._controller_messages.pop(guild_id, None)
+            self._playback_channels.pop(guild_id, None)
+            self._controller_meta.pop(guild_id, None)
+            self._current_meta.pop(guild_id, None)
+            self._controller_last_refresh.pop(guild_id, None)
+            self._current_entries.pop(guild_id, None)
         self._recent_track_ids.pop(guild_id, None)
         self._recent_track_signatures.pop(guild_id, None)
-        self._current_meta.pop(guild_id, None)
-        self._controller_last_refresh.pop(guild_id, None)
+        self._autoplay_cache.pop(guild_id, None)
         self._guild_generations[guild_id] += 1
-        self._current_entries.pop(guild_id, None)
         # This handler also runs for a voice disconnect or channel move, where the
         # guild is still joined and a later request must keep seeing a bumped
         # counter. Only drop the counters once the bot actually leaves: nothing can
@@ -1622,6 +666,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if self.bot.get_guild(guild_id) is None:
             self._stop_generations.pop(guild_id, None)
             self._guild_generations.pop(guild_id, None)
+            self._admission_generations.pop(guild_id, None)
         try:
             await self.backend.close_guild(guild_id)
         except PlaybackUnavailable:
@@ -1636,8 +681,18 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
 
     @commands.Cog.listener()
     async def on_cog_add(self, cog: commands.Cog) -> None:
-        if getattr(cog, "qualified_name", None) == "Audio":
+        if self._closing:
+            return
+        if getattr(cog, "qualified_name", None) in {"Audio", "TidalPlayer"}:
             for guild in self.bot.guilds:
+                gid = guild.id
+                if (
+                    gid not in self._controller_messages
+                    and gid not in self._current_entries
+                    and gid not in self._cancel_events
+                    and await self.backend.get(gid) is None
+                ):
+                    continue
                 try:
                     await self.on_guild_remove(guild)
                 except Exception as error:
@@ -1715,6 +770,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if snapshot.current or snapshot.queued:
             return
         generation = self._guild_generations[guild_id]
+        rec_task = self._controller_recommendation_tasks.pop(guild_id, None)
+        if rec_task is not None and not rec_task.done():
+            rec_task.cancel()
         message = self._controller_messages.pop(guild_id, None)
         self._stop_controller_view(guild_id)
         self._current_entries.pop(guild_id, None)
@@ -1757,7 +815,14 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         self, *, tokens: Mapping[str, str] | None = None, retry_if_missing: bool = False,
     ) -> None:
         async with self._spotify_commit_lock:
-            if tokens is not None and self._spotify_fingerprint == _spotify_fingerprint(tokens):
+            if tokens is not None and self.sp is not None and (
+                self._spotify_fingerprint == _spotify_fingerprint(tokens)
+                or self._spotify_fingerprint == (
+                    str(tokens.get("client_id") or ""),
+                    str(tokens.get("client_secret") or ""),
+                    str(tokens.get("refresh_token") or ""),
+                )
+            ):
                 # Persisting a rotated refresh token notifies this cog as well;
                 # rebuilding for our own write would blank the live client.
                 return
@@ -1774,72 +839,85 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
 
     async def _initialize_spotify_locked(self) -> None:
         """Build a fresh client, then swap it in; readers never see a half state."""
-        async with self._spotify_auth_lock:
-            if not SPOTIFY_AVAILABLE:
-                self._apply_spotify(None, None, None, ("", "", ""))
-                return
-            tokens = await self.bot.get_shared_api_tokens("spotify")
-            cid = tokens.get("client_id")
-            csec = tokens.get("client_secret")
-            if not cid or not csec:
-                self._apply_spotify(None, None, None, ("", "", ""))
-                return
-            client: Any | None = None
-            oauth: Any | None = None
-            refresh_token: str | None = None
-            stored_refresh_token = tokens.get("refresh_token")
+        initial_token_info = self._pending_spotify_token_info
+        if not SPOTIFY_AVAILABLE:
+            self._apply_spotify(None, None, None, _spotify_fingerprint({}))
+            return
+        tokens = await self.bot.get_shared_api_tokens("spotify")
+        cid = tokens.get("client_id")
+        csec = tokens.get("client_secret")
+        if not cid or not csec:
+            self._apply_spotify(None, None, None, _spotify_fingerprint({}))
+            return
+        client: Any | None = None
+        oauth: Any | None = None
+        refresh_token: str | None = None
+        stored_refresh_token = tokens.get("refresh_token")
+        if (
+            initial_token_info is not None
+            and stored_refresh_token
+            and stored_refresh_token == str(initial_token_info.get("refresh_token") or "")
+        ):
             try:
-                if stored_refresh_token:
-                    token_info = {
-                        "access_token": "",
-                        "refresh_token": stored_refresh_token,
-                        "expires_at": 0,
-                        "scope": SPOTIFY_OAUTH_SCOPE,
-                    }
-                    oauth = self._new_spotify_oauth(
-                        cid,
-                        csec,
-                        token_info=token_info,
-                    )
-                    validated = await self.tidal._run_blocking(
-                        lambda: oauth.validate_token(token_info),
-                        timeout=15.0,
-                    )
-                    if isinstance(validated, dict) and validated.get("refresh_token"):
-                        client = await self.tidal._run_blocking(
-                            lambda: spotipy.Spotify(
-                                auth_manager=oauth,
-                                requests_timeout=15.0,
-                            ),
-                            timeout=15.0,
-                        )
-                        refresh_token = str(validated["refresh_token"])
-                        if refresh_token != stored_refresh_token:
-                            await self.bot.set_shared_api_tokens(
-                                "spotify",
-                                refresh_token=refresh_token,
-                            )
-
-                if client is None:
-                    oauth = None
-                    client = await self.tidal._run_blocking(
-                        lambda: spotipy.Spotify(
-                            client_credentials_manager=SpotifyClientCredentials(
-                                cid,
-                                csec,
-                                cache_handler=MemoryCacheHandler(),
-                            ),
-                            requests_timeout=15.0,
-                        ),
-                        timeout=15.0,
-                    )
+                oauth = self._new_spotify_oauth(cid, csec, token_info=initial_token_info)
+                client = await self._run_ext_blocking(
+                    lambda: spotipy.Spotify(auth_manager=oauth, requests_timeout=15.0),
+                    timeout=15.0,
+                )
+                refresh_token = str(initial_token_info["refresh_token"])
             except Exception as error:
-                _log_provider_failure("Spotify", "client initialization", error)
+                _log_provider_failure("Spotify", "OAuth session activate", error)
                 client = None
                 oauth = None
                 refresh_token = None
-            applied_token = refresh_token if refresh_token is not None else str(stored_refresh_token or "")
-            self._apply_spotify(client, oauth, refresh_token, (str(cid), str(csec), applied_token))
+        elif stored_refresh_token:
+            # Isolate OAuth restore so a revoked user token falls back to client credentials.
+            try:
+                token_info = {
+                    "access_token": "",
+                    "refresh_token": stored_refresh_token,
+                    "expires_at": 0,
+                    "scope": SPOTIFY_OAUTH_SCOPE,
+                }
+                oauth = self._new_spotify_oauth(cid, csec, token_info=token_info)
+                validated = await self._run_ext_blocking(
+                    lambda: oauth.validate_token(token_info),
+                    timeout=15.0,
+                )
+                if isinstance(validated, dict) and validated.get("refresh_token"):
+                    client = await self._run_ext_blocking(
+                        lambda: spotipy.Spotify(auth_manager=oauth, requests_timeout=15.0),
+                        timeout=15.0,
+                    )
+                    refresh_token = str(validated["refresh_token"])
+                    if refresh_token != stored_refresh_token:
+                        await self.bot.set_shared_api_tokens(
+                            "spotify", refresh_token=refresh_token,
+                        )
+            except Exception as error:
+                _log_provider_failure("Spotify", "OAuth session restore", error)
+                client = None
+                oauth = None
+                refresh_token = None
+        if client is None:
+            oauth = None
+            try:
+                client = await self._run_ext_blocking(
+                    lambda: spotipy.Spotify(
+                        client_credentials_manager=SpotifyClientCredentials(
+                            cid, csec, cache_handler=MemoryCacheHandler(),
+                        ),
+                        requests_timeout=15.0,
+                    ),
+                    timeout=15.0,
+                )
+            except Exception as error:
+                _log_provider_failure("Spotify", "client initialization", error)
+                client = None
+        if self._closing:
+            return
+        applied_token = refresh_token if refresh_token is not None else str(stored_refresh_token or "")
+        self._apply_spotify(client, oauth, refresh_token, _spotify_fingerprint({"client_id": cid, "client_secret": csec, "refresh_token": applied_token}))
 
     def _apply_spotify(
         self,
@@ -1880,8 +958,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 and parsed.username is None
                 and parsed.password is None
             )
-        except ValueError as error:
-            raise SpotifyLoginError("Invalid Spotify redirect URL.") from error
+        except ValueError:
+            raise SpotifyLoginError("Invalid Spotify redirect URL.") from None
         if not is_expected_redirect:
             raise SpotifyLoginError("Invalid Spotify redirect URL.")
 
@@ -1950,7 +1028,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             raise SpotifyLoginError("Spotify client credentials are not configured.")
 
         oauth = self._new_spotify_oauth(client_id, client_secret, state=state)
-        token_info = await self.tidal._run_blocking(
+        token_info = await self._run_ext_blocking(
             lambda: oauth.get_access_token(code, as_dict=True, check_cache=False),
             timeout=20.0,
         )
@@ -1971,7 +1049,11 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 "spotify",
                 refresh_token=str(token_info["refresh_token"]),
             )
-            await self._initialize_spotify_locked()
+            self._pending_spotify_token_info = token_info
+            try:
+                await self._initialize_spotify_locked()
+            finally:
+                self._pending_spotify_token_info = None
             if self._spotify_auth_manager is None or self.sp is None:
                 raise RuntimeError("Spotify session could not activate after authorization.")
 
@@ -1995,7 +1077,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             oauth = self._spotify_auth_manager
         if client is None:
             raise RuntimeError("Spotify client is unavailable")
-        result = await self.tidal._run_blocking(
+        result = await self._run_ext_blocking(
             lambda: operation(client),
             timeout=timeout,
         )
@@ -2020,7 +1102,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                                 self._spotify_fingerprint = (
                                     self._spotify_fingerprint[0],
                                     self._spotify_fingerprint[1],
-                                    refresh_token,
+                                    _secret_digest(refresh_token),
                                 )
             except Exception as error:
                 _log_provider_failure("Spotify", "token persistence", error)
@@ -2040,23 +1122,22 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 self._youtube_retry_after = now + PROVIDER_RETRY_COOLDOWN
             tokens = await self.bot.get_shared_api_tokens("youtube")
             key = tokens.get("api_key")
-            fingerprint = f"key:{key or ''}"
+            fingerprint = f"key:{_secret_digest(key)}"
             if self.yt is not None and fingerprint == self._youtube_key_fingerprint:
-                # The installed client already matches this key; a rebuild
-                # would be redundant work in the shared executor.
                 return
             client: Any | None = None
             if YOUTUBE_API_AVAILABLE and key:
                 try:
                     from .providers.google_transport import IsolatedHttpRequest
-                    client = await self.tidal._run_blocking(
+                    client = await self._run_ext_blocking(
                         lambda: build("youtube", "v3", developerKey=key, cache_discovery=False,
                                       requestBuilder=IsolatedHttpRequest),
                         timeout=15.0,
                     )
                 except Exception as error:
                     _log_provider_failure("YouTube", "client initialization", error)
-            # Swap only after the build; a failed rebuild clears the stale client.
+            if self._closing:
+                return
             self.yt = client
             self._youtube_key_fingerprint = fingerprint
             if retry_if_missing and client is not None:
@@ -2150,9 +1231,11 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
     def _is_recent_autoplay_track(self, guild_id: int, track: Any) -> bool:
         track_id = str(getattr(track, "id", "") or "")
         signature = self._tidal_track_signature(track)
+        recent_ids = self._recent_track_ids.get(guild_id, ())
+        recent_sigs = self._recent_track_signatures.get(guild_id, ())
         return bool(
-            (track_id and track_id in self._recent_track_ids[guild_id])
-            or (signature and signature in self._recent_track_signatures[guild_id])
+            (track_id and track_id in recent_ids)
+            or (signature and signature in recent_sigs)
         )
 
     async def _is_current_or_queued_track(self, guild_id: int, track_id: str, signature: str) -> bool:
@@ -2180,13 +1263,13 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if request_is_cancelled(self, ctx):
             await ctx.send(embed=_error_embed("Playback request cancelled. Please try again."))
             return None
-        stop_generation = self._stop_generations[ctx.guild.id]
+        stop_generation = self._stop_generations.get(ctx.guild.id, 0)
         channel = getattr(getattr(ctx.author, "voice", None), "channel", None)
         if channel is None:
             await ctx.send(embed=_error_embed("Join a voice channel first."))
             return None
-        if self.bot.get_cog("Audio") is not None:
-            await ctx.send(embed=_error_embed("Unload Audio before using native playback."))
+        if self.bot.get_cog("Audio") is not None or self.bot.get_cog("TidalPlayer") is not None:
+            await ctx.send(embed=_error_embed("Unload Audio and the original TidalPlayer before using native playback."))
             return None
         permissions = channel.permissions_for(ctx.guild.me)
         if not permissions.connect or not permissions.speak:
@@ -2196,23 +1279,30 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if session is not None and session.snapshot().channel_id != channel.id:
             await ctx.send(embed=_error_embed("Join my voice channel to queue music."))
             return None
+        created_new = False
         try:
             async with self._guild_lock(ctx.guild.id):
                 existing = await self.backend.get(ctx.guild.id)
-                # The ownership check belongs under the lock: the unlocked read
-                # can see a client that is about to be replaced, or miss one
-                # that appears while this request waits.
+                if existing is not None and existing.snapshot().channel_id != channel.id:
+                    await ctx.send(embed=_error_embed("Join my voice channel to queue music."))
+                    return None
                 if existing is None and ctx.guild.voice_client is not None:
                     await ctx.send(embed=_error_embed("Another cog owns this server's voice connection."))
                     return None
                 initial_volume = await self.config.guild(ctx.guild).volume() if existing is None else None
-                session = await self.backend.connect(ctx.guild, channel)
-                if type(initial_volume) is int and 0 <= initial_volume <= 150 and initial_volume != 100:
-                    await session.set_volume(initial_volume)
+                created_new = existing is None
+            session = await self.backend.connect(ctx.guild, channel)
+            if type(initial_volume) is int and 0 <= initial_volume <= 150 and initial_volume != 100:
+                await session.set_volume(initial_volume)
         except PlaybackUnavailable:
             await ctx.send(embed=_error_embed("Could not connect native voice. Check permissions and setup doctor."))
             return None
-        if self._closing or stop_generation != self._stop_generations[ctx.guild.id]:
+        if self._closing or stop_generation != self._stop_generations.get(ctx.guild.id, 0):
+            if created_new:
+                try:
+                    await self.backend.close_guild(ctx.guild.id)
+                except (AttributeError, PlaybackUnavailable):
+                    pass
             await ctx.send(embed=_error_embed("Playback request cancelled. Please try again."))
             return None
         self._playback_channels[ctx.guild.id] = ctx.channel
@@ -2266,10 +1356,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             else:
                 reason = None if accepted else "capacity"
             if accepted:
-                self._guild_generations[ctx.guild.id] += 1
+                self._admission_generations[ctx.guild.id] += 1
                 queued += 1
             else:
-                skipped += 1
                 cancel_event.set()
                 break
         return queued, skipped, reason
@@ -2304,6 +1393,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 interrupted = True
                 break
             if isinstance(item, BaseException):
+                if not isinstance(item, Exception):
+                    raise item
                 # One unavailable provider item must not abort the import.
                 skipped += 1
                 processed += 1
@@ -2313,8 +1404,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 )
                 processed += 1
                 if outcome != "queued":
-                    skipped += 1
                     capacity_hit = outcome == "capacity"
+                    if capacity_hit:
+                        skipped += 1
                     interrupted = True
                     break
                 queued += 1
@@ -2344,18 +1436,19 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             # Distinguish a full queue from a user cancellation: bulk imports
             # report the two very differently.
             return "capacity"
-        self._guild_generations[ctx.guild.id] += 1
+        self._admission_generations[ctx.guild.id] += 1
         self._playback_channels[ctx.guild.id] = ctx.channel
-        # A separately posted player panel does not complete a deferred slash
-        # response. Acknowledge the first slash request as well as queued tracks.
+        next_up_changed = (not snapshot.queued) or (request is not None and request.next_up)
         if show_embed and (was_waiting or getattr(ctx, "interaction", None) is not None):
             try:
                 message = await ctx.send(embed=make_queue_embed(entry.meta))
-                task = asyncio.create_task(self._delete_after(message, QUEUED_EMBED_DELETE_DELAY))
-                self._tasks.add(task)
+                if not self._closing:
+                    task = asyncio.create_task(self._delete_after(message, QUEUED_EMBED_DELETE_DELAY))
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
             except discord.HTTPException:
                 log.debug("Could not send queued confirmation in guild %s", ctx.guild.id)
-        if was_waiting and show_embed:
+        if was_waiting and show_embed and next_up_changed:
             await self._refresh_controller(ctx.guild.id, force=True)
         return "queued"
 
@@ -2503,6 +1596,13 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             message = await ctx.send(embed=discord.Embed(title=f"Importing {label} collection", color=COLOR_BLUE))
             items = await self.public_audio_resolver.fetch_collection(parsed.identifier, 100)
             total = len(items)
+            if total == 0 and not cancel.is_set() and not self._closing:
+                try:
+                    await message.edit(embed=_error_embed(Messages.ERROR_NO_TRACKS_FOUND))
+                except Exception:
+                    pass
+                message = None
+                return
 
             async def entries() -> AsyncIterator[PlaybackEntry]:
                 for item in items:
@@ -2559,6 +1659,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             "limit": limit, "autocorrect": 1, "api_key": api_key, "format": "json",
         }
         try:
+            if self._closing:
+                return []
             session = self._lastfm_session
             if session is None or session.closed:
                 session = aiohttp.ClientSession(
@@ -2635,7 +1737,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 return_exceptions=True,
             )
             for (artist, title), results in zip(batch, searches):
-                if isinstance(results, Exception):
+                if isinstance(results, BaseException):
+                    if not isinstance(results, Exception):
+                        raise results
                     _log_provider_failure("Tidal", "suggestion lookup", results)
                     continue
                 if not results:
@@ -2767,10 +1871,10 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 self._recommendation_tasks.pop(guild_id, None)
                 self._recommendation_task_sources.pop(guild_id, None)
 
-        if not failed:
-            # Only a completed lookup may be remembered; a failure must stay
-            # retryable for the same track instead of caching an empty list.
-            self._recommendation_cache[guild_id] = (source, recommendations)
+        if not failed and not self._closing:
+            active_meta = self._controller_meta.get(guild_id) or self._current_meta.get(guild_id)
+            if self._recommendation_source(active_meta) == source:
+                self._recommendation_cache[guild_id] = (source, recommendations)
         return recommendations
 
     def _schedule_controller_recommendations(self, guild_id: int) -> None:
@@ -2779,15 +1883,18 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         source = self._recommendation_source(meta)
         if not source or self._recommendations_cached(guild_id, meta):
             return
+        if not TIDALAPI_AVAILABLE or getattr(self.tidal, "_login_cache", None) is False:
+            return
 
+        expected_name = f"tidalplayer-controller-recommendations-{guild_id}-{source}"
         existing = self._controller_recommendation_tasks.get(guild_id)
         if existing is not None and not existing.done():
-            if existing.get_name().endswith(f"-{source}"):
+            if existing.get_name() == expected_name:
                 return
             existing.cancel()
         task = asyncio.create_task(
             self._refresh_controller_recommendations(guild_id, source),
-            name=f"tidalplayer-controller-recommendations-{guild_id}-{source}",
+            name=expected_name,
         )
         self._controller_recommendation_tasks[guild_id] = task
 
@@ -2817,14 +1924,18 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                     and self._recommendation_source(current_meta) == source
                 )
 
-            player = await self._get_session_for_guild(guild_id)
-            view = await self._controller_view(
-                guild_id, paused=player.snapshot().paused if player else False,
-            )
-            await self._activate_controller_view(
-                guild_id, view, lambda active_view: message.edit(view=active_view, allowed_mentions=discord.AllowedMentions.none()),
-                still_current=still_current,
-            )
+            async with self._controller_lock(guild_id):
+                if not await still_current():
+                    return
+                player = await self._get_session_for_guild(guild_id)
+                view = await self._controller_view(
+                    guild_id, paused=player.snapshot().paused if player else False,
+                )
+                await self._activate_controller_view_locked(
+                    guild_id, view,
+                    lambda active_view: message.edit(view=active_view, allowed_mentions=discord.AllowedMentions.none()),
+                    still_current=still_current,
+                )
         except asyncio.CancelledError:
             raise
         except (discord.HTTPException, discord.Forbidden, discord.NotFound):
@@ -2841,7 +1952,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
     ) -> PlayerControllerView:
         meta = self._controller_meta.get(guild_id) or self._current_meta.get(guild_id)
         recommendations = self._cached_recommendations(guild_id, meta)
-        autoplay_enabled = await self.config.guild_from_id(guild_id).autoplay_enabled()
+        autoplay_enabled = await self._get_autoplay_enabled(guild_id)
         session = await self.backend.get(guild_id)
         snapshot = session.snapshot() if session is not None else None
         queued = snapshot.queued if snapshot is not None else ()
@@ -2887,6 +1998,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             self._stop_controller_view(guild_id)
             if previous is not None:
                 await _delete_message_safe(previous)
+            if not await self._entry_is_current(guild_id, entry.entry_id):
+                await _delete_message_safe(message)
+                return False
             self._controller_views[guild_id] = view
             self._controller_messages[guild_id] = message
             published = True
@@ -2923,27 +2037,59 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             return
         session = await self.backend.get(guild_id)
         if session is None:
-            await interaction.followup.send("Nothing is playing.", ephemeral=True)
+            await safe_followup(interaction, "Nothing is playing.", ephemeral=True)
             return
         current = session.snapshot().current
         if self._closing or generation != self._guild_generations[guild_id]:
             return
         if current is None:
-            await interaction.followup.send("Nothing is playing.", ephemeral=True)
+            await safe_followup(interaction, "Nothing is playing.", ephemeral=True)
             return
-        # The deferral and lookups could outlive the clicked track. The session
-        # verifies the entry identity under its lock, so a boundary that lands
-        # in between cannot discard the next track.
         meta = current.meta
         if not await session.skip(entry_id=current.entry_id):
-            await interaction.followup.send("Nothing is playing.", ephemeral=True)
+            await safe_followup(interaction, "Nothing is playing.", ephemeral=True)
             return
         user = getattr(interaction, "user", None)
         who = getattr(user, "mention", None) or "Someone"
-        await interaction.followup.send(
+        await safe_followup(
+            interaction,
             view=skip_notice(who, meta),
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    def is_active_controller_message(self, interaction: discord.Interaction) -> bool:
+        """Reject clicks coming from stale/superseded controller messages."""
+        guild = getattr(interaction, "guild", None)
+        msg = getattr(interaction, "message", None)
+        if guild is None or msg is None:
+            return True
+        active = self._controller_messages.get(guild.id)
+        if active is None:
+            return False
+        return msg is active or getattr(msg, "id", None) == getattr(active, "id", None)
+
+    async def _get_autoplay_enabled(self, guild_id: int) -> bool:
+        cached = self._autoplay_cache.get(guild_id)
+        if cached is not None:
+            return cached
+        enabled = bool(await self.config.guild_from_id(guild_id).autoplay_enabled())
+        self._autoplay_cache[guild_id] = enabled
+        return enabled
+
+    async def _set_autoplay(self, guild: discord.Guild, mode: bool | None) -> bool:
+        async with self._guild_lock(guild.id):
+            setting = self.config.guild(guild).autoplay_enabled
+            if mode is None:
+                enabled = bool(await setting())
+            else:
+                enabled = bool(mode)
+                await setting.set(enabled)
+                if not enabled:
+                    task = self._autoplay_tasks.pop(guild.id, None)
+                    if task is not None:
+                        task.cancel()
+            self._autoplay_cache[guild.id] = enabled
+            return enabled
 
     async def can_control_player(self, interaction: discord.Interaction) -> bool:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
@@ -2953,10 +2099,13 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         return session is not None and user_channel is not None and session.snapshot().channel_id == user_channel.id
 
     async def can_change_guild_settings(self, interaction: discord.Interaction) -> bool:
-        """Allow bot owners or members with Manage Guild to change shared settings."""
+        """Allow bot owners, Red admins, or members with Manage Guild to change shared settings."""
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             return False
         if await self.bot.is_owner(interaction.user):
+            return True
+        is_admin = getattr(self.bot, "is_admin", None)
+        if callable(is_admin) and await is_admin(interaction.user):
             return True
         permissions = getattr(interaction.user, "guild_permissions", None)
         return bool(getattr(permissions, "manage_guild", False))
@@ -3060,18 +2209,23 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         if interaction.guild is None:
             return
         if not await self.can_change_guild_settings(interaction):
-            await interaction.response.send_message(
-                "You need the Manage Server permission to change autoplay.", ephemeral=True
+            await safe_send_response(
+                interaction,
+                "You need the Manage Server permission to change autoplay.",
+                ephemeral=True,
             )
             return
         if not await safe_defer(interaction):
             return
-        # Read-modify-write under the guild lock: two rapid clicks must net to
-        # one toggle instead of both setting the same state.
         async with self._guild_lock(interaction.guild.id):
             setting = self.config.guild(interaction.guild).autoplay_enabled
             enabled = not await setting()
             await setting.set(enabled)
+            if not enabled:
+                task = self._autoplay_tasks.pop(interaction.guild.id, None)
+                if task is not None:
+                    task.cancel()
+            self._autoplay_cache[interaction.guild.id] = enabled
         log.info("Autoplay %s for guild %s", "enabled" if enabled else "disabled", interaction.guild.id)
         await self._refresh_controller(interaction.guild.id, interaction)
 
@@ -3086,7 +2240,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         async with self._guild_lock(interaction.guild.id):
             session = await self.backend.get(interaction.guild.id)
             if session is None or not await session.set_paused(not session.snapshot().paused):
-                await interaction.followup.send("No active player is available.", ephemeral=True)
+                await safe_followup(interaction, "No active player is available.", ephemeral=True)
                 return
         await self._refresh_controller(interaction.guild.id, interaction)
 
@@ -3105,7 +2259,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             return
         user = getattr(interaction, "user", None)
         who = getattr(user, "mention", None) or "Someone"
-        await interaction.followup.send(
+        await safe_followup(
+            interaction,
             view=stop_notice(who, "Queue has been cleared."),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -3124,9 +2279,16 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             return "failed"
         signature = self._tidal_track_signature(tidal_track)
         try:
+            if self._closing or stop_generation != self._stop_generations[guild_id]:
+                return "failed"
+            if generation != self._guild_generations[guild_id]:
+                return "failed"
+            if await self._is_current_or_queued_track(guild_id, selected_id, signature):
+                return "duplicate"
+            meta = await self._extract_meta(tidal_track)
             # Serialize the check/enqueue window: two clicks on the same option
             # must not both observe an empty queue and enqueue the track twice.
-            async with self._controller_lock(guild_id):
+            async with self._guild_lock(guild_id):
                 if self._closing or stop_generation != self._stop_generations[guild_id]:
                     return "failed"
                 # A track-start reseal moves the panel generation: a click from
@@ -3138,21 +2300,16 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                     return "failed"
                 if await self._is_current_or_queued_track(guild_id, selected_id, signature):
                     return "duplicate"
-                meta = await self._extract_meta(tidal_track)
                 entry = self._tidal_entry(tidal_track, meta, interaction.user.id)
-                if await self.backend.get(guild_id) is not session or self._closing:
-                    return "failed"
-                if await self._is_current_or_queued_track(guild_id, selected_id, signature):
-                    return "duplicate"
-                if self._closing or stop_generation != self._stop_generations[guild_id]:
-                    return "failed"
                 if not await session.enqueue(entry):
                     return "failed"
-                self._guild_generations[guild_id] += 1
-            message = await interaction.followup.send(embed=make_queue_embed(meta), wait=True)
-            if message is not None:
+                self._admission_generations[guild_id] += 1
+            await self._refresh_controller(guild_id, force=True)
+            message = await safe_followup(interaction, embed=make_queue_embed(meta), wait=True)
+            if message is not None and not self._closing:
                 task = asyncio.create_task(self._delete_after(message, QUEUED_EMBED_DELETE_DELAY))
                 self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
             return "queued"
         except asyncio.CancelledError:
             raise
@@ -3170,7 +2327,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
     async def _autoplay_allowed(self, guild_id: int, session: PlaybackSession, generation: int) -> bool:
         if self._closing or generation != self._guild_generations[guild_id]:
             return False
-        if not await self.config.guild_from_id(guild_id).autoplay_enabled():
+        if not await self._get_autoplay_enabled(guild_id):
             return False
         if await self.backend.get(guild_id) is not session:
             return False
@@ -3190,10 +2347,11 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                     return
                 if self._is_recent_autoplay_track(guild_id, track):
                     continue
-                meta = await self._extract_meta(track)
-                if not await self._autoplay_allowed(guild_id, session, generation):
-                    return
-                entry = self._tidal_entry(track, meta, None)
+                try:
+                    meta = await self._extract_meta(track)
+                    entry = self._tidal_entry(track, meta, None)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    continue
                 if await session.enqueue(entry):
                     return
         except asyncio.CancelledError:
@@ -3328,10 +2486,13 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             self._last_progress_edit.pop(message_id, None)
 
     async def _fetch_all_spotify_tracks(self, playlist_id: str) -> List[Any]:
+        cancel = _ACTIVE_BATCH_CANCEL.get()
         all_items: List[Any] = []
         seen_next: set[str] = set()
         offset = 0
         while offset < MAX_ITEMS:
+            if self._closing or (cancel is not None and cancel.is_set()):
+                break
             resp = await self._run_spotify(
                 lambda client, o=offset: client.playlist_items(
                     playlist_id, limit=100, offset=o,
@@ -3363,6 +2524,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         return all_items[:MAX_ITEMS]
 
     async def _fetch_all_spotify_album_tracks(self, album_id: str, album_meta: dict | None = None) -> Tuple[List[Any], str]:
+        cancel = _ACTIVE_BATCH_CANCEL.get()
         all_items: List[Any] = []
         album_name = album_id
         try:
@@ -3392,6 +2554,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 and next_url not in seen_next_urls
                 and len(all_items) < MAX_ITEMS
             ):
+                if self._closing or (cancel is not None and cancel.is_set()):
+                    break
                 seen_next_urls.add(next_url)
                 resp = await self._run_spotify(
                     lambda client, r=resp: client.next(r),
@@ -3417,12 +2581,16 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
 
     async def _fetch_all_youtube_tracks(self, playlist_id: str) -> Tuple[List[Any], bool]:
         """Return the playlist items and whether the listing stopped early."""
+        cancel = _ACTIVE_BATCH_CANCEL.get()
         all_items: List[Any] = []
         page_token: Optional[str] = None
         seen_page_tokens: set[str] = set()
         raw_count = 0
         truncated = False
         while raw_count < MAX_ITEMS:
+            if self._closing or (cancel is not None and cancel.is_set()):
+                truncated = True
+                break
             if page_token:
                 if page_token in seen_page_tokens:
                     log.warning(
@@ -3435,7 +2603,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             kwargs: Dict[str, Any] = {"part": "snippet", "playlistId": playlist_id, "maxResults": 50}
             if page_token:
                 kwargs["pageToken"] = page_token
-            resp = await self.tidal._run_blocking(
+            resp = await self._run_ext_blocking(
                 self.yt.playlistItems().list(**kwargs).execute, timeout=20.0
             )
             if not isinstance(resp, dict):
@@ -3479,15 +2647,16 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             query = item_processor(item)
             if not query:
                 return None
+            if isinstance(query, NormalizedCandidate) and not query.isrc and not query.query.strip():
+                return None
             track = None
             if _is_tidal_track(query):
                 track = query
             else:
                 if isinstance(query, NormalizedCandidate) and query.isrc:
                     track = await self.tidal.get_track_by_isrc(query.isrc)
-                if isinstance(query, str) and ISRC_PATTERN.match(query):
-                    isrc = ISRC_PATTERN.match(query).group(1).upper()
-                    track = await self.tidal.get_track_by_isrc(isrc)
+                if isinstance(query, str) and (isrc_match := ISRC_PATTERN.match(query)):
+                    track = await self.tidal.get_track_by_isrc(isrc_match.group(1).upper())
                 if not track:
                     results = await self.tidal.search(query.query if isinstance(query, NormalizedCandidate) else query, filter_remixes=filter_remixes)
                     if results:
@@ -3539,6 +2708,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             return
         # Provider-controlled collection names are untrusted: escape before
         # clamping so titles and the Source line cannot inject Markdown.
+        thumbnail_url = safe_display_url(thumbnail_url, 2048)
         source_name = escape_display(name, 100)
         trunc_name = clamp_text(source_name, 50)
         total = len(items)
@@ -3592,6 +2762,16 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                         upd.set_thumbnail(url=thumbnail_url)
                     await self._edit_progress_message(pmsg, upd)
                     last_up = current_count
+            if queued:
+                await self._refresh_controller(guild_id, force=True)
+        except Exception as error:
+            interrupted = True
+            _log_provider_failure(provider, "batch queue processing", error)
+            try:
+                await pmsg.edit(embed=_error_embed(Messages.ERROR_FETCH_FAILED))
+            except Exception:
+                pass
+        else:
             status = self._import_status(interrupted, cancel_event, capacity=capacity_hit)
             if status == "Finished":
                 final = discord.Embed(
@@ -3600,8 +2780,6 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                     color=color,
                 )
             else:
-                # A cancelled import must not report a success title for a
-                # partial queue.
                 description = f"Queued {queued}/{total}. Skipped {skipped}."
                 pending = max(0, total - queued - skipped)
                 if pending:
@@ -3617,12 +2795,6 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 final.set_thumbnail(url=thumbnail_url)
             try:
                 await pmsg.edit(embed=final)
-            except Exception:
-                pass
-        except Exception as error:
-            _log_provider_failure("Tidal", "batch queue processing", error)
-            try:
-                await pmsg.edit(embed=_error_embed(Messages.ERROR_FETCH_FAILED))
             except Exception:
                 pass
         finally:
@@ -3710,7 +2882,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             await self._reply(ctx, "Playnext accepts one track, video, or search. Use play for albums and playlists.")
             return
         external_search = provider_url is None and platform in {"youtube", "soundcloud"}
-        if external_search and (
+        if provider_url is None and (
             len(query) > 300
             or any(ord(char) < 32 or unicodedata.category(char) == "Cc" for char in query)
         ):
@@ -3759,8 +2931,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             else:
                 await self._handle_youtube_video(ctx, provider_url.identifier)
             return
-        if ISRC_PATTERN.match(query):
-            isrc = ISRC_PATTERN.match(query).group(1).upper()
+        if (isrc_match := ISRC_PATTERN.match(query)):
+            isrc = isrc_match.group(1).upper()
             track = await self.tidal.get_track_by_isrc(isrc)
             if track:
                 await self._load_and_queue_track(ctx, track)
@@ -3934,7 +3106,12 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 lambda client: client.playlist(playlist_id, fields="name,images"),
                 timeout=15.0,
             )
-            items = await self._fetch_all_spotify_tracks(playlist_id)
+            req = current_request(self, ctx)
+            cancel_token = _ACTIVE_BATCH_CANCEL.set(req.batch if req is not None else None)
+            try:
+                items = await self._fetch_all_spotify_tracks(playlist_id)
+            finally:
+                _ACTIVE_BATCH_CANCEL.reset(cancel_token)
             thumb = _first_image_url(meta.get("images"))
             await self._process_track_list(
                 ctx, items, meta.get("name", "Spotify Playlist"),
@@ -3983,7 +3160,12 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 lambda client: client.album(album_id),
                 timeout=15.0,
             )
-            items, album_name = await self._fetch_all_spotify_album_tracks(album_id, album_meta)
+            req = current_request(self, ctx)
+            cancel_token = _ACTIVE_BATCH_CANCEL.set(req.batch if req is not None else None)
+            try:
+                items, album_name = await self._fetch_all_spotify_album_tracks(album_id, album_meta)
+            finally:
+                _ACTIVE_BATCH_CANCEL.reset(cancel_token)
             thumb = _first_image_url(album_meta.get("images"))
             await self._process_track_list(
                 ctx, items, album_name,
@@ -4016,7 +3198,11 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             videos: list[YouTubeVideoMetadata] = []
             if await self._youtube_ready():
                 try:
-                    items, truncated = await self._fetch_all_youtube_tracks(playlist_id)
+                    cancel_token = _ACTIVE_BATCH_CANCEL.set(cancel)
+                    try:
+                        items, truncated = await self._fetch_all_youtube_tracks(playlist_id)
+                    finally:
+                        _ACTIVE_BATCH_CANCEL.reset(cancel_token)
                     for item in items:
                         try:
                             snippet = item["snippet"]
@@ -4049,8 +3235,6 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 and stop_generation == self._stop_generations[guild_id]
                 and session_current
             )
-            interrupted = total == 0 and not no_tracks
-
             async def entries() -> AsyncIterator[PlaybackEntry | BaseException]:
                 for start in range(0, total, SEARCH_BATCH_SIZE):
                     batch = await asyncio.gather(
@@ -4098,9 +3282,18 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
     @commands.hybrid_command(name="tidalsearch")
     @commands.guild_only()
     @playback_request()
+    @commands.dynamic_cooldown(playback_cooldown, commands.BucketType.user)
     async def tsearch(self, ctx: commands.Context, *, query: str):
         """Search Tidal and choose from top results."""
         await self._defer(ctx)
+        query = query.strip()
+        if not query or len(query) > 300 or any(unicodedata.category(char) == "Cc" for char in query):
+            await self._reply(ctx, "Search terms must be 1–300 characters and contain no control characters.")
+            return
+        channel = getattr(getattr(ctx.author, "voice", None), "channel", None)
+        if channel is None:
+            await ctx.send(embed=_error_embed("Join a voice channel first."))
+            return
         if not await self.check_ready(ctx):
             return
         filter_remixes = await self.config.guild(ctx.guild).filter_remixes()
@@ -4114,27 +3307,32 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
 
     @commands.hybrid_command(name="now")
     @commands.guild_only()
+    @commands.dynamic_cooldown(playback_cooldown, commands.BucketType.user)
     async def tnowplaying(self, ctx: commands.Context):
         """Resend the current native playback controller."""
-        if ctx.guild is None:
-            return
         await self._defer(ctx)
         session = await self.backend.get(ctx.guild.id)
-        current = session.snapshot().current if session is not None else None
+        if session is None:
+            await ctx.send(embed=_error_embed(Messages.ERROR_NOT_PLAYING))
+            return
+        snapshot = session.snapshot()
+        current = snapshot.current
         if current is None:
             await ctx.send(embed=_error_embed(Messages.ERROR_NOT_PLAYING))
             return
-        # Record the authoritative current track and resend under the controller
-        # lock: a concurrent track_started must not interleave between the map
-        # writes and the panel resend.
-        async with self._controller_lock(ctx.guild.id):
-            self._playback_channels[ctx.guild.id] = ctx.channel
-            self._current_entries[ctx.guild.id] = current
-            self._current_meta[ctx.guild.id] = current.meta
-            self._controller_meta[ctx.guild.id] = current.meta
-            refreshed = await self._resend_controller_for_track_start_locked(
-                guild_id=ctx.guild.id, ctx=ctx,
-            )
+        author = getattr(ctx, "author", None)
+        if author is not None:
+            author_channel = getattr(getattr(author, "voice", None), "channel", None)
+            if author_channel is None or author_channel.id != snapshot.channel_id:
+                await self._reply(ctx, "Join my voice channel to control playback.")
+                return
+        self._playback_channels[ctx.guild.id] = ctx.channel
+        self._current_entries[ctx.guild.id] = current
+        self._current_meta[ctx.guild.id] = current.meta
+        self._controller_meta[ctx.guild.id] = current.meta
+        refreshed = await self._resend_controller_for_track_start(
+            guild_id=ctx.guild.id, ctx=ctx,
+        )
         if not refreshed:
             await ctx.send(embed=_error_embed("Could not refresh the player panel. Playback may have changed."))
 
@@ -4146,9 +3344,11 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
         session = await self.backend.get(ctx.guild.id)
         snapshot = session.snapshot() if session is not None else PlaybackSnapshot(None, (), False, None)
         view = QueueView(self, ctx.guild.id, snapshot)
+        self._queue_views.add(view)
         try:
             view.message = await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
         except BaseException:
+            self._queue_views.discard(view)
             view.stop()
             raise
 
@@ -4389,7 +3589,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 "Open this URL and authorize Spotify:\n"
                 f"<{authorize_url}>\n\n"
                 "After Spotify redirects you, the local page may fail to load because "
-                "DripBot is hosted remotely. Copy the complete URL from your browser, "
+                "this bot is hosted remotely. Copy the complete URL from your browser, "
                 "then press **Finish Spotify login** below and paste it.",
                 view=view,
             )
@@ -4409,6 +3609,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                 embed=_error_embed("Could not start Spotify authentication.")
             )
             return
+        except BaseException:
+            self._clear_spotify_login(ctx.author.id)
+            raise
         await ctx.send(embed=_success_embed("Check your DMs to finish Spotify login."))
 
     @tidalsetup.command(name="spotifystatus")
@@ -4470,6 +3673,9 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
             await ctx.send(embed=_error_embed(Messages.ERROR_NO_TIDALAPI))
             return
         session = self.tidal.session
+        if session is None:
+            await ctx.send(embed=_error_embed("Tidal client is unavailable. Reload TidalPlayerExp."))
+            return
         try:
             login_url, future = await self.tidal._run_blocking(
                 session.login_oauth, timeout=15.0
@@ -4480,8 +3686,8 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                     f"You have {login_url.expires_in} seconds."
                 )
             except discord.Forbidden:
-                # The device code stays pending until it expires, but nobody
-                # received the link, so say what actually happened.
+                if hasattr(future, "cancel"):
+                    future.cancel()
                 await ctx.send(embed=_error_embed(
                     "I could not DM you the Tidal login link. Allow direct messages "
                     "from this server and try again; a pending login expires on its own."
@@ -4512,6 +3718,7 @@ class TidalPlayerExp(PlaybackCommands, commands.Cog):
                     return
                 await self.tokens.replace(snapshot)
                 self.tidal.invalidate_login_cache()
+            self.tidal.start_refresh_loop()
             await ctx.send(embed=_success_embed("Tidal authentication successful!"))
         except asyncio.TimeoutError:
             await ctx.send(embed=_error_embed("Authentication timed out. Please try again."))

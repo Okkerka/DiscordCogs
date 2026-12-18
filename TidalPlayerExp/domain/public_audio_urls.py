@@ -71,7 +71,7 @@ def canonical_public_audio_url(value: str) -> tuple[str, str, str]:
         if any(not (key.casefold().startswith("utm_") or key.casefold() in _TRACKING_KEYS) for key, _ in query):
             raise ValueError
         host = parts.hostname.lower()
-        path = parts.path.removesuffix("/")
+        path = parts.path.removesuffix("/").lower()
         segments = path.split("/")[1:]
         if not path.startswith("/") or any(_SLUG.fullmatch(segment) is None for segment in segments):
             raise ValueError

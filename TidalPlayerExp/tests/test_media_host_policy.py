@@ -76,7 +76,7 @@ def test_out_of_range_legacy_ipv4_leading_octets_are_not_addresses(host):
     # is not an address at all, so it must fall through to hostname policy
     # rather than raise AddressValueError or map to a different canonical IP.
     assert _legacy_ipv4(host) is None
-    assert classify_media_host(host) == PUBLIC
+    assert classify_media_host(host) == BLOCKED
 
 
 @pytest.mark.parametrize("url", [

@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
+from ..domain.media_hosts import has_control_char
 from ..domain.public_audio_urls import parse_public_audio_url
 
 
@@ -30,10 +32,15 @@ class MalformedProviderURL(ValueError):
     pass
 
 
-_TIDAL_TYPES = {"track", "video", "album", "playlist", "mix"}
-_SPOTIFY_TYPES = {"track", "album", "playlist"}
-_YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
-_YOUTUBE_EMBED_HOSTS = {"youtube-nocookie.com", "www.youtube-nocookie.com"}
+_TIDAL_TYPES: Final = frozenset({"track", "video", "album", "playlist", "mix"})
+_SPOTIFY_TYPES: Final = frozenset({"track", "album", "playlist"})
+_YOUTUBE_HOSTS: Final = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"})
+_YOUTUBE_EMBED_HOSTS: Final = frozenset({"youtube-nocookie.com", "www.youtube-nocookie.com"})
+_ALL_YOUTUBE_HOSTS: Final = _YOUTUBE_HOSTS | _YOUTUBE_EMBED_HOSTS | frozenset({"youtu.be"})
+_EXPLICIT_URL_SCHEMES: Final = frozenset({"http", "https", "ftp", "file", "javascript", "data"})
+_MAX_URL_LENGTH: Final = 2048
+_MAX_TIDAL_ID_LENGTH: Final = 32
+_MAX_SPOTIFY_ID_LENGTH: Final = 64
 _YOUTUBE_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
 _YOUTUBE_PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _TIDAL_COLLECTION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -63,13 +70,23 @@ def _youtube_video(identifier: str | None) -> ProviderURL:
 def parse_provider_url(value: str) -> ProviderURL | None:
     """Parse only exact supported HTTPS URLs; a provider lookalike raises."""
     value = _normalize_url(value)
+    if len(value) > _MAX_URL_LENGTH:
+        raise MalformedProviderURL("Malformed provider URL")
     try:
         parts = urlsplit(value)
-    except ValueError as error:
-        raise MalformedProviderURL("Malformed provider URL") from error
+    except ValueError:
+        raise MalformedProviderURL("Malformed provider URL") from None
     if not parts.scheme and not parts.netloc:
         return None
-    if any(character.isspace() or ord(character) < 32 for character in value) or "\\" in value:
+    if (
+        not parts.netloc
+        and "://" not in value
+        and parts.scheme.lower() not in _EXPLICIT_URL_SCHEMES
+    ):
+        # Ordinary search queries with colons (e.g. "Re:Zero opening") parse as
+        # scheme="re", netloc="" — treat them as search text rather than URLs.
+        return None
+    if any(character.isspace() for character in value) or has_control_char(value) or "\\" in value:
         raise MalformedProviderURL("Malformed provider URL")
     if (
         parts.scheme != "https" or not parts.hostname
@@ -79,8 +96,8 @@ def parse_provider_url(value: str) -> ProviderURL | None:
     try:
         if parts.port not in (None, 443):
             raise ValueError("Unsupported provider port")
-    except ValueError as error:
-        raise MalformedProviderURL("Malformed provider URL") from error
+    except ValueError:
+        raise MalformedProviderURL("Malformed provider URL") from None
     host = parts.hostname.lower()
     if host in {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"} or host.endswith(".bandcamp.com"):
         try:
@@ -98,7 +115,10 @@ def parse_provider_url(value: str) -> ProviderURL | None:
         if len(path) != 2 or path[0] not in _TIDAL_TYPES or not path[1]:
             raise MalformedProviderURL("Unsupported Tidal URL")
         if path[0] in {"track", "album", "video"}:
-            if not (path[1].isascii() and path[1].isdecimal() and any(c != "0" for c in path[1])):
+            if (
+                len(path[1]) > _MAX_TIDAL_ID_LENGTH
+                or not (path[1].isascii() and path[1].isdecimal() and any(c != "0" for c in path[1]))
+            ):
                 raise MalformedProviderURL("Tidal media identifiers must be positive ASCII numbers")
         elif _TIDAL_COLLECTION_ID.fullmatch(path[1]) is None:
             raise MalformedProviderURL("Unsupported Tidal collection identifier")
@@ -110,16 +130,21 @@ def parse_provider_url(value: str) -> ProviderURL | None:
             path = path[1:]
         if path and path[0] == "embed":
             path = path[1:]
-        if len(path) != 2 or path[0] not in _SPOTIFY_TYPES or not path[1].isalnum():
+        if (
+            len(path) != 2
+            or path[0] not in _SPOTIFY_TYPES
+            or len(path[1]) > _MAX_SPOTIFY_ID_LENGTH
+            or not (path[1].isascii() and path[1].isalnum())
+        ):
             raise MalformedProviderURL("Unsupported Spotify URL")
         return ProviderURL(ProviderKind.SPOTIFY, path[0], path[1])
-    if host in _YOUTUBE_HOSTS | _YOUTUBE_EMBED_HOSTS or host == "youtu.be":
+    if host in _ALL_YOUTUBE_HOSTS:
         if "//" in parts.path:
             raise MalformedProviderURL("Unsupported YouTube URL")
         try:
             query = parse_qs(parts.query, keep_blank_values=True, max_num_fields=100)
-        except ValueError as error:
-            raise MalformedProviderURL("Malformed provider URL") from error
+        except ValueError:
+            raise MalformedProviderURL("Malformed provider URL") from None
 
         def _single(name: str) -> str | None:
             values = query.get(name)
@@ -153,6 +178,4 @@ def parse_provider_url(value: str) -> ProviderURL | None:
                 raise MalformedProviderURL("Unsupported YouTube URL")
             return _youtube_video(path[1])
         raise MalformedProviderURL("Unsupported YouTube URL")
-    if "." in host:
-        raise MalformedProviderURL("Unsupported provider URL")
-    return None
+    raise MalformedProviderURL("Unsupported provider URL")

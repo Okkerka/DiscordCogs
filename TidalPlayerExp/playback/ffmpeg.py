@@ -23,7 +23,8 @@ from urllib.parse import urlsplit
 import discord
 from discord import oggparse
 
-from ..domain.media_hosts import LOOPBACK, PUBLIC, classify_media_host
+from ..domain.media_hosts import LOOPBACK, PUBLIC, classify_media_host, has_control_char, validate_media_url
+from ._tasks import retain_task
 from ._tasks import retain_task
 from .errors import PlaybackStartError, PlaybackUnavailable
 from .models import ResolvedSource
@@ -47,6 +48,7 @@ _ALLOWED_HEADERS = (
     ("referer", "Referer"),
     ("origin", "Origin"),
 )
+_ALLOWED_HEADER_NAMES = frozenset(name for name, _ in _ALLOWED_HEADERS)
 # Uploaded bytes are untrusted even on Discord's CDN. Do not let an XML/text
 # playlist disguised as MP4 trigger arbitrary nested network requests.
 _UPLOAD_DEMUXERS = "aac,aiff,asf,avi,flac,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,ogg,wav"
@@ -127,6 +129,8 @@ class _StderrReader:
         self._drained = threading.Event()
         if not inspect_duration or stream is None:
             self._metadata_ready.set()
+        self._lock = threading.Lock()
+        self._reason_epoch = 0
         self._thread: threading.Thread | None = None
         if stream is not None:
             self._thread = threading.Thread(
@@ -136,19 +140,31 @@ class _StderrReader:
 
     def clear_reason(self) -> None:
         """Forget a transient provider warning once audio flow has resumed."""
-        self.reason = None
+        with self._lock:
+            self.reason = None
+            self._reason_epoch += 1
 
     def _drain(self, stream: BinaryIO) -> None:
         tail = b""
+        seen_epoch = 0
         try:
             # Buffered read(n) can wait to fill n bytes even though FFmpeg has
             # already printed its short input header. read1 drains it promptly.
             read_chunk = getattr(stream, "read1", stream.read)
             while chunk := read_chunk(4096):
-                if self.reason is None or not self._metadata_ready.is_set():
+                with self._lock:
+                    if self._reason_epoch != seen_epoch:
+                        tail = b""
+                        seen_epoch = self._reason_epoch
+                    need_reason = self.reason is None
+                if need_reason or not self._metadata_ready.is_set():
                     combined = tail + chunk
-                    if self.reason is None:
-                        self.reason = _stderr_reason(combined)
+                    if need_reason:
+                        found_reason = _stderr_reason(combined)
+                        if found_reason is not None:
+                            with self._lock:
+                                if self.reason is None and self._reason_epoch == seen_epoch:
+                                    self.reason = found_reason
                     if not self._metadata_ready.is_set():
                         match = _INPUT_DURATION_PATTERN.search(combined)
                         if match is not None:
@@ -283,18 +299,14 @@ def _public_media_url(url: str) -> bool:
     ``2852039166`` for 169.254.169.254.
     """
     try:
-        parts = urlsplit(url)
-        _ = parts.port
-        hostname = parts.hostname
-    except (TypeError, ValueError):
+        validate_media_url(url, allow_loopback=True, allow_http=True, strict_port=False)
+        return True
+    except ValueError:
         return False
-    if parts.scheme.lower() not in {"https", "http"} or not hostname:
-        return False
-    return classify_media_host(hostname) in {PUBLIC, LOOPBACK}
 
 
 def _has_control(value: str) -> bool:
-    return any(unicodedata.category(character) == "Cc" for character in value)
+    return has_control_char(value)
 
 
 def _feature_present(output: str, feature: str) -> bool:
@@ -424,6 +436,9 @@ class _FFmpegAudioSource(discord.AudioSource):
                 continue
             break
 
+        with self._state_lock:
+            if self._closed:
+                return b""
         if failed:
             raise self._mark_failed()
         if ended:
@@ -448,11 +463,12 @@ class _FFmpegAudioSource(discord.AudioSource):
             # must not be reported as a track that finished normally.
             self._stderr.wait_drained(_EOF_DRAIN_SECONDS)
             if self._stderr.reason:
+                error = self._mark_failed()
                 log.warning(
                     "FFmpeg stream ended with a provider failure: %s",
                     self.failure_summary("playback_failed"),
                 )
-                raise self._mark_failed()
+                raise error
             return b""
         if self._copied and not _opus_packet_is_20ms(packet):
             raise _InvalidPacketDuration
@@ -507,7 +523,7 @@ class _FFmpegAudioSource(discord.AudioSource):
     def failure_summary(self, default: str) -> str:
         """Return a safe failure category, excluding provider text and arguments."""
         code = self._failure_exit
-        if not isinstance(code, int) or not -2147483648 <= code <= 4294967295:
+        if type(code) is not int or not -2147483648 <= code <= 4294967295:
             code = None
         reason = self._stderr.reason or default
         if code is not None and -127 <= code < 0:
@@ -621,8 +637,8 @@ class FFmpegSourceFactory:
                 capability_task.cancel()
                 await asyncio.gather(capability_task, return_exceptions=True)
 
-        cleanup_tasks = tuple(self._cleanup_tasks)
-        if cleanup_tasks:
+        while self._cleanup_tasks:
+            cleanup_tasks = tuple(self._cleanup_tasks)
             await asyncio.gather(*cleanup_tasks, return_exceptions=True)
 
     @staticmethod
@@ -630,7 +646,7 @@ class FFmpegSourceFactory:
         normalized: dict[str, str] = {}
         for name, value in headers.items():
             lowered = name.lower()
-            if lowered not in {allowed[0] for allowed in _ALLOWED_HEADERS}:
+            if lowered not in _ALLOWED_HEADER_NAMES:
                 continue
             if lowered in normalized or _has_control(name) or _has_control(value):
                 raise PlaybackStartError()
@@ -779,6 +795,11 @@ class FFmpegSourceFactory:
     async def _cleanup(source: _FFmpegAudioSource) -> None:
         await asyncio.to_thread(source.cleanup)
 
+    async def _cleanup_retained(self, source: _FFmpegAudioSource) -> None:
+        cleanup_task = asyncio.create_task(self._cleanup(source))
+        retain_task(self._cleanup_tasks, cleanup_task)
+        await asyncio.shield(cleanup_task)
+
     async def _prime(self, source: _FFmpegAudioSource) -> None:
         priming = asyncio.create_task(asyncio.to_thread(source.prime))
         timed_out = False
@@ -789,22 +810,18 @@ class FFmpegSourceFactory:
                 asyncio.shield(priming), timeout=_PRIME_TIMEOUT_SECONDS
             )
         except asyncio.CancelledError:
-            # Retain before awaiting cleanup: a second cancellation during that
-            # await must not leave the priming thread unowned.
             self._retain_background_task(priming)
-            await asyncio.shield(self._cleanup(source))
+            await self._cleanup_retained(source)
             raise
         except TimeoutError:
-            # Retain before awaiting cleanup, like the cancellation path: the
-            # priming thread can finish with an error while cleanup runs.
             self._retain_background_task(priming)
-            await self._cleanup(source)
+            await self._cleanup_retained(source)
             timed_out = True
         except _InvalidPacketDuration:
-            await self._cleanup(source)
+            await self._cleanup_retained(source)
             invalid_duration = True
         except Exception:  # noqa: BLE001 - unexpected worker failures are sanitized below
-            await self._cleanup(source)
+            await self._cleanup_retained(source)
             failed = True
         if invalid_duration:
             raise _InvalidPacketDuration
@@ -844,6 +861,8 @@ class FFmpegSourceFactory:
         if failed:
             raise PlaybackStartError()
         if invalid_duration:
+            if self._closed:
+                raise PlaybackUnavailable()
             if not capability.libopus:
                 raise PlaybackUnavailable()
             retry = await self._construct(capability, source, copied=False)

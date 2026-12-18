@@ -14,6 +14,7 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -233,7 +234,7 @@ def _extract(
         else:
             raise RuntimeRepairError("archive_invalid")
     except (OSError, EOFError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
-        raise RuntimeRepairError("archive_invalid") from exc
+        raise RuntimeRepairError("archive_invalid") from None
     if found != selected.keys():
         raise RuntimeRepairError("archive_member_invalid")
     destination.chmod(0o700)
@@ -268,6 +269,7 @@ async def _probe(executable: Path, *args: str) -> bytes:
                 str(executable), *args, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                 env={**os.environ, "DENO_NO_UPDATE_CHECK": "1"},
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             assert process.stdout is not None
             output = bytearray()
@@ -279,12 +281,12 @@ async def _probe(executable: Path, *args: str) -> bytes:
                 raise RuntimeRepairError("probe_failed")
             return bytes(output)
     except (OSError, TimeoutError) as exc:
-        raise RuntimeRepairError("probe_failed") from exc
+        raise RuntimeRepairError("probe_failed") from None
     finally:
         if process is not None and process.returncode is None:
             try:
                 process.kill()
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             # A second cancellation (e.g. owner abort followed by cog unload)
             # must not release staging while a child still holds its executable.
@@ -312,7 +314,7 @@ async def _validate(ffmpeg: Path, deno: Path) -> None:
     if not version.startswith(f"deno {DENO_VERSION} ".encode()):
         raise RuntimeRepairError("probe_failed")
     result = await _probe(
-        deno, "eval", "--no-config", "--no-lock", "--no-remote", "--no-npm",
+        deno, "eval", "--deny-env", "--no-config", "--no-lock", "--no-remote", "--no-npm",
         "--cached-only", "--no-prompt", "--deny-net", "--deny-import",
         "if (6 * 7 !== 42) throw new Error('runtime check failed'); console.log('tidalplayerexp-deno-ok')",
     )
@@ -332,17 +334,17 @@ class ManagedRuntime:
         root = self.directory
         marker = root / "active"
         try:
-            if root.is_symlink() or not _regular(marker) or marker.stat().st_size > 80:
+            if not _plain(root, directory=True) or not _plain(marker, directory=False) or marker.stat().st_size > 80:
                 return None
             with marker.open("rb") as stream:
                 name = stream.read(80).decode("ascii").strip()
             if not re.fullmatch(r"runtime-[0-9a-f]{32}", name):
                 return None
             generation = root / name
-            if generation.is_symlink() or generation.resolve() != root.resolve() / name:
+            if not _plain(generation, directory=True) or generation.resolve() != root.resolve() / name:
                 return None
             manifest = generation / "runtime.json"
-            if not _regular(manifest) or manifest.stat().st_size > 4096:
+            if not _plain(manifest, directory=False) or manifest.stat().st_size > 4096:
                 return None
             metadata = json.loads(manifest.read_bytes())
             if not isinstance(metadata, dict):
@@ -352,7 +354,7 @@ class ManagedRuntime:
                 if filename not in (tool, tool + ".exe"):
                     return None
                 binary = generation / filename
-                if not _regular(binary) or not os.access(binary, os.X_OK):
+                if not _plain(binary, directory=False) or not os.access(binary, os.X_OK):
                     return None
             return generation, metadata
         except (OSError, UnicodeError, ValueError):
@@ -394,7 +396,7 @@ class ManagedRuntime:
         try:
             protected = tuple(Path(path).resolve() for path in protected_paths)
         except (OSError, RuntimeError) as exc:
-            raise RuntimeRepairError("cleanup_failed") from exc
+            raise RuntimeRepairError("cleanup_failed") from None
         task = asyncio.create_task(_worker(partial(self._cleanup, protected)))
         self._task = task
         try:
@@ -462,28 +464,26 @@ class ManagedRuntime:
                     if not is_marker and not stop.is_set() and _plain_directory_chain(candidate):
                         candidate.rmdir()
         except (OSError, UnicodeError, ValueError) as exc:
-            raise RuntimeRepairError("cleanup_failed") from exc
+            raise RuntimeRepairError("cleanup_failed") from None
 
     async def close(self) -> None:
         """Stop repairs before cog unload; existing activated binaries stay on disk."""
         self._closed = True
         task = self._task
-        self._task = None
         if task is None:
             return
         task.cancel()
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            # Cancelling the repair task is expected; a cancellation of the
-            # caller must still propagate even when the task happened to be
-            # done at that instant.
-            if not task.cancelled():
+            current_task = asyncio.current_task()
+            if not task.cancelled() or (current_task is not None and current_task.cancelling() > 0):
                 raise
         except RuntimeRepairError:
             pass
         finally:
-            self._task = None
+            if self._task is task:
+                self._task = None
 
     async def _download(self, session: aiohttp.ClientSession, asset: _Asset, path: Path) -> str:
         try:
@@ -495,24 +495,27 @@ class ManagedRuntime:
                 if length is not None and int(length) != asset.size:
                     raise RuntimeRepairError("download_size")
                 total = 0
+                def _write_chunk(handle, data: bytes) -> None:
+                    digest.update(data)
+                    handle.write(data)
+
                 with path.open("xb") as output:
                     async for chunk in response.content.iter_chunked(_CHUNK):
                         total += len(chunk)
                         if total > asset.size:
                             raise RuntimeRepairError("download_size")
-                        digest.update(chunk)
-                        output.write(chunk)
+                        await asyncio.to_thread(_write_chunk, output, chunk)
                 if total != asset.size:
                     raise RuntimeRepairError("download_size")
             return digest.hexdigest()
         except TimeoutError as exc:
-            raise RuntimeRepairError("download_timeout") from exc
+            raise RuntimeRepairError("download_timeout") from None
         except OSError as exc:
-            raise RuntimeRepairError("download_io") from exc
+            raise RuntimeRepairError("download_io") from None
         except ValueError as exc:
-            raise RuntimeRepairError("download_size") from exc
+            raise RuntimeRepairError("download_size") from None
         except aiohttp.ClientError as exc:
-            raise RuntimeRepairError("download_failed") from exc
+            raise RuntimeRepairError("download_failed") from None
 
     async def _repair(self) -> None:
         stage: Path | None = None
@@ -532,14 +535,18 @@ class ManagedRuntime:
                         for tool in ("ffmpeg", "deno")
                     )
 
-                if await _worker(intact):
+                try:
+                    is_intact = await _worker(intact)
+                except OSError:
+                    is_intact = False
+                if is_intact:
                     try:
                         await _validate(generation / metadata["ffmpeg"], generation / metadata["deno"])
                         return
                     except RuntimeRepairError:
                         pass  # An explicit repair replaces a matching but broken installation.
             root = self.directory
-            if root.is_symlink():
+            if root.exists() and not _plain(root, directory=True):
                 raise RuntimeRepairError("activation_failed")
             root.mkdir(parents=True, exist_ok=True)
             stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
@@ -578,14 +585,14 @@ class ManagedRuntime:
             os.replace(marker, root / "active")
             stage = None
         except OSError as exc:
-            raise RuntimeRepairError("activation_failed") from exc
+            raise RuntimeRepairError("activation_failed") from None
         finally:
             # Cleanup must not replace the mapped error: a Windows handle still
             # held by a just-run validation binary can make rmtree raise.
             try:
                 if marker is not None:
-                    marker.unlink(missing_ok=True)
+                    await asyncio.to_thread(marker.unlink, missing_ok=True)
                 if stage is not None:
-                    shutil.rmtree(stage)
+                    await asyncio.to_thread(shutil.rmtree, stage)
             except OSError:
                 pass

@@ -1,6 +1,7 @@
 """Components V2 now-playing controller for TidalPlayerExp."""
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -14,7 +15,7 @@ from .embeds import (
     source_link_label,
     source_quality_field,
 )
-from .interactions import safe_defer
+from .interactions import safe_defer, safe_followup, safe_send_response
 
 if TYPE_CHECKING:
     from ..domain.models import TrackMeta
@@ -28,9 +29,9 @@ def _short(value: str, limit: int = 100) -> str:
 def _track_info(meta: TrackMeta, *, autoplay_enabled: bool, position: float | None = None) -> str:
     # These budgets also reserve space for next-up text and controller labels
     # within Discord's 4000-character Components V2 message budget.
-    title = escape_display(meta.get("title") or "Unknown track", 512)
-    artist = escape_display(meta.get("artist") or "Unknown artist")
-    album = escape_display(meta.get("album") or "Unknown album")
+    title = escape_display(meta.get("title"), 512) or "Unknown track"
+    artist = escape_display(meta.get("artist")) or "Unknown artist"
+    album = escape_display(meta.get("album")) or "Unknown album"
     quality_label, quality = source_quality_field(meta)
     duration = display_duration(meta)
     source_url = safe_display_url(meta.get("share_url"))
@@ -46,13 +47,20 @@ def _track_info(meta: TrackMeta, *, autoplay_enabled: bool, position: float | No
     if meta.get("source") != "Uploaded file":
         info += f"**Autoplay:** {autoplay_state}\n"
     info += f"**Duration:** {duration}"
-    if position is not None and position >= 0:
-        elapsed = format_duration(int(position))
-        dur_seconds = meta.get("duration") or 0
-        if dur_seconds > 0:
-            remaining = format_duration(max(0, int(dur_seconds - position)))
+    if (
+        isinstance(position, (int, float))
+        and not isinstance(position, bool)
+        and math.isfinite(position)
+        and position >= 0
+    ):
+        dur_seconds = meta.get("duration")
+        if isinstance(dur_seconds, int) and not isinstance(dur_seconds, bool) and dur_seconds > 0:
+            elapsed_s = min(dur_seconds, int(position))
+            elapsed = format_duration(elapsed_s)
+            remaining = format_duration(max(0, dur_seconds - elapsed_s))
             info += f"\n**Position (snapshot):** {elapsed} / {duration} · **Remaining:** {remaining}"
         else:
+            elapsed = format_duration(int(position))
             info += f"\n**Position (snapshot):** {elapsed}"
     if source_url:
         info += f"\n[Open in {escape_display(source_link_label(meta), 64)}]({source_url})"
@@ -83,10 +91,20 @@ class PlayerControllerView(discord.ui.LayoutView):
         self._build_layout()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        is_active = getattr(self.cog, "is_active_controller_message", None)
+        if callable(is_active) and not is_active(interaction):
+            await safe_send_response(
+                interaction,
+                "This player panel is outdated. Use the latest panel or run now.",
+                ephemeral=True,
+            )
+            return False
         if await self.cog.can_control_player(interaction):
             return True
-        await interaction.response.send_message(
-            "Join the bot's voice channel to use playback controls.", ephemeral=True
+        await safe_send_response(
+            interaction,
+            "Join the bot's voice channel to use playback controls.",
+            ephemeral=True,
         )
         return False
 
@@ -165,9 +183,17 @@ class PlayerControllerView(discord.ui.LayoutView):
         else:
             options = []
             for index, track in enumerate(self.recommendations):
-                title = str(getattr(track, "full_name", None) or getattr(track, "name", "Unknown"))
-                artist = str(getattr(getattr(track, "artist", None), "name", "Unknown"))
-                options.append(discord.SelectOption(label=_short(title), description=_short(artist), value=str(index)))
+                raw_title = getattr(track, "full_name", None) or getattr(track, "name", None)
+                raw_artist = getattr(getattr(track, "artist", None), "name", None)
+                title = " ".join(str(raw_title or "").split()) or "Unknown track"
+                artist = " ".join(str(raw_artist or "").split())
+                options.append(
+                    discord.SelectOption(
+                        label=_short(title),
+                        description=_short(artist) if artist else None,
+                        value=str(index),
+                    )
+                )
             select = discord.ui.Select(
                 placeholder="Choose a suggested song",
                 options=options,
@@ -199,13 +225,14 @@ class PlayerControllerView(discord.ui.LayoutView):
             None,
         )
         if select is None:
-            await interaction.followup.send(
+            await safe_followup(
+                interaction,
                 "These suggestions expired. Play a track again to refresh them.",
                 ephemeral=True,
             )
             return
         if not select.values or select.values[0] == "none":
-            await interaction.followup.send("No suggestion was selected.", ephemeral=True)
+            await safe_followup(interaction, "No suggestion was selected.", ephemeral=True)
             return
 
         try:
@@ -213,7 +240,8 @@ class PlayerControllerView(discord.ui.LayoutView):
         except (TypeError, ValueError):
             index = -1
         if not 0 <= index < len(self.recommendations):
-            await interaction.followup.send(
+            await safe_followup(
+                interaction,
                 "These suggestions expired. Play a track again to refresh them.",
                 ephemeral=True,
             )
@@ -221,6 +249,6 @@ class PlayerControllerView(discord.ui.LayoutView):
 
         status = await self.cog.queue_recommendation(interaction, self.recommendations[index])
         if status == "duplicate":
-            await interaction.followup.send("That suggestion is already in the queue.", ephemeral=True)
+            await safe_followup(interaction, "That suggestion is already in the queue.", ephemeral=True)
         elif status != "queued":
-            await interaction.followup.send("Could not queue that suggestion.", ephemeral=True)
+            await safe_followup(interaction, "Could not queue that suggestion.", ephemeral=True)

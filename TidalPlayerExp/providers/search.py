@@ -14,7 +14,7 @@ from ..playback.models import SourceKind, SourceReference
 from .public_audio import PublicAudioResolver
 from .youtube_resolver import (
     YouTubeResolver,
-    _metadata_from_mapping,
+    metadata_from_mapping,
 )
 
 _SEARCH_DEADLINE = 30.0
@@ -40,9 +40,9 @@ def _validated_query(query: object) -> str:
     return query
 
 
-def _search_args(worker: YouTubeResolver, query: str, platform: Literal["youtube", "soundcloud"]) -> list[str]:
-    root = worker._resolved_dependency_root()
-    args = worker._common_args(None, root)
+async def _search_args(worker: YouTubeResolver, query: str, platform: Literal["youtube", "soundcloud"]) -> list[str]:
+    root = await worker.resolve_dependency_root()
+    args = worker.common_args(None, root)
     if platform == "youtube":
         extractor = "^youtube:search$,^youtube$"
         template = _YOUTUBE_TEMPLATE
@@ -86,7 +86,7 @@ def _public_youtube(payload: object) -> None:
 
 def _youtube_result(payload: object) -> tuple[SourceReference, TrackMeta]:
     _public_youtube(payload)
-    metadata = _metadata_from_mapping(payload)
+    metadata = metadata_from_mapping(payload)
     reference = SourceReference(SourceKind.YOUTUBE, metadata.video_id)
     return reference, {
         "title": metadata.title,
@@ -103,7 +103,7 @@ def _youtube_result(payload: object) -> tuple[SourceReference, TrackMeta]:
 
 
 def _soundcloud_result(payload: object) -> tuple[SourceReference, TrackMeta]:
-    metadata = PublicAudioResolver._metadata(payload, SourceKind.SOUNDCLOUD)
+    metadata = PublicAudioResolver.metadata_from_mapping(payload, SourceKind.SOUNDCLOUD, flat=True)
     return metadata.reference, metadata.meta
 
 
@@ -113,12 +113,18 @@ async def search_provider(
     platform: Literal["youtube", "soundcloud"],
 ) -> tuple[SourceReference, TrackMeta] | None:
     """Return one safe, metadata-only search result from YouTube or SoundCloud."""
+    if platform not in ("youtube", "soundcloud"):
+        raise SourceResolutionError() from None
     try:
-        if platform not in ("youtube", "soundcloud"):
-            raise ValueError
         query = _validated_query(query)
-        args = _search_args(worker, query, platform)
-        output = await worker._run_child(args, deadline=_SEARCH_DEADLINE, ceiling=_SEARCH_OUTPUT_LIMIT)
+    except Exception:
+        raise SourceResolutionError() from None
+    try:
+        args = await _search_args(worker, query, platform)
+    except Exception:  # noqa: BLE001 - dependency validation errors are transient unavailability
+        raise PlaybackUnavailable() from None
+    try:
+        output = await worker.run_child(args, deadline=_SEARCH_DEADLINE, ceiling=_SEARCH_OUTPUT_LIMIT)
         payload = _one_document(output)
         if payload is None:
             return None

@@ -8,8 +8,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from ..domain.media_hosts import has_control_char
 from ..domain.models import TrackMeta
-from ..playback.errors import SourceResolutionError
+from ..playback.errors import PlaybackUnavailable, SourceResolutionError
 from ..playback.models import ResolvedSource, SourceKind, SourceReference
 from ..ui.display import clamp_text
 
@@ -83,7 +84,7 @@ class AttachmentResolver:
     def _file_details(attachment: object) -> tuple[str, str]:
         filename = getattr(attachment, "filename", None)
         content_type = getattr(attachment, "content_type", None)
-        if not isinstance(filename, str) or not filename or any(ord(char) < 32 for char in filename):
+        if not isinstance(filename, str) or not filename or has_control_char(filename):
             raise ValueError(_ERR_FORMAT)
         if content_type is not None and not isinstance(content_type, str):
             raise ValueError(_ERR_FORMAT)  # noqa: TRY004 - admission errors have one public type
@@ -104,13 +105,13 @@ class AttachmentResolver:
         raw_url = getattr(attachment, "url", None)
         if (
             not isinstance(raw_url, str) or not raw_url or len(raw_url) > _MAX_URL_LENGTH
-            or any(char.isspace() or ord(char) < 32 for char in raw_url) or "\\" in raw_url
+            or any(char.isspace() for char in raw_url) or has_control_char(raw_url) or "\\" in raw_url
         ):
             raise ValueError(_ERR_LINK)
         try:
             parts = urlsplit(raw_url)
             port = parts.port
-        except ValueError as error:
+        except ValueError:
             raise ValueError(_ERR_CDN) from None
         if (
             parts.scheme.lower() != "https"
@@ -138,18 +139,18 @@ class AttachmentResolver:
             raise ValueError(_ERR_LINK)
         try:
             decoded_filename = unquote(encoded_filename, encoding="utf-8", errors="strict")
-        except UnicodeDecodeError as error:
+        except UnicodeDecodeError:
             raise ValueError(_ERR_LINK) from None
         if (
             decoded_filename != filename or not decoded_filename
             or decoded_filename in {".", ".."}
             or "/" in decoded_filename or "\\" in decoded_filename
-            or any(ord(char) < 32 for char in decoded_filename)
+            or has_control_char(decoded_filename)
         ):
             raise ValueError(_ERR_LINK)
 
         expires_at = now + _MAX_TTL_SECONDS
-        expiry_values = parse_qs(parts.query, keep_blank_values=True).get("ex")
+        expiry_values = parse_qs(parts.query, keep_blank_values=True, max_num_fields=64).get("ex")
         if expiry_values is not None:
             if len(expiry_values) != 1 or _SIGNED_EXPIRY.fullmatch(expiry_values[0]) is None:
                 raise ValueError(_ERR_LINK)
@@ -186,6 +187,8 @@ class AttachmentResolver:
 
     async def resolve(self, reference: SourceReference) -> ResolvedSource:
         """Return a live CDN URL only for a registered opaque attachment reference."""
+        if self._closed:
+            raise PlaybackUnavailable()
         now = self._clock()
         self._purge_expired(now)
         if (

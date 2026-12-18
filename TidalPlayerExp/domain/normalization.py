@@ -17,7 +17,10 @@ FILTER_KEYWORDS: Final = frozenset(
         "reverbed", "slowed down", "nightcore", "daycore",
     }
 )
-FILTER_REGEX: Final = re.compile("|".join(re.escape(kw) for kw in FILTER_KEYWORDS), re.IGNORECASE)
+FILTER_REGEX: Final = re.compile(
+    r"\b(?:" + "|".join(re.escape(kw) for kw in sorted(FILTER_KEYWORDS, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
 
 YOUTUBE_SKIP_TITLES: Final = frozenset(
     {"[deleted video]", "deleted video", "private video", "[private video]"}
@@ -55,7 +58,8 @@ def ensure_aware(value: datetime) -> datetime:
 
 
 def format_duration(seconds: int) -> str:
-    minutes, remainder = divmod(seconds, 60)
+    safe_seconds = max(0, int(seconds))
+    minutes, remainder = divmod(safe_seconds, 60)
     hours, minutes = divmod(minutes, 60)
     if hours:
         return f"{hours}:{minutes:02d}:{remainder:02d}"

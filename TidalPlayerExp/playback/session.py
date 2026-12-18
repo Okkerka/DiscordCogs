@@ -21,7 +21,7 @@ from ._tasks import retain_task
 from .errors import PlaybackUnavailable
 from .ffmpeg import AudioSourceFactory
 from .interfaces import PlaybackEventSink, SourceLeases, SourceResolver
-from .models import PlaybackEntry, PlaybackSnapshot
+from .models import PlaybackEntry, PlaybackSnapshot, SourceKind
 
 log = logging.getLogger(__name__)
 
@@ -171,7 +171,7 @@ class NativePlaybackSession:
         elapsed = 0.0 if self._started_at is None else paused_at - self._started_at
         position = self._current.start_time + elapsed
         duration = self._current.meta["duration"]
-        if duration:
+        if duration > 0:
             # After the track-end callback the runner still awaits the old
             # source's cleanup thread before the completion block resets the
             # timers: a finished track must not report a growing position.
@@ -282,6 +282,8 @@ class NativePlaybackSession:
             replaces_entry_id=current.entry_id,
         )
         self._pause_on_start = paused
+        self._paused = paused
+        self._paused_at = time.monotonic() if paused else None
         self._running = True
         self._runner = asyncio.create_task(self._restart(self._cleanup_barrier, None))
         return self._cleanup_barrier
@@ -432,7 +434,10 @@ class NativePlaybackSession:
                 self._paused = False
                 self._paused_at = None
                 if not self._queue:
-                    self._running = False
+                    self._running = True
+                    self._runner = asyncio.create_task(
+                        self._restart(self._cleanup_barrier, pending)
+                    )
                     return True
                 # Dropping the parked replacement must not strand the tracks
                 # already waiting (repeat hand-off can leave a live worker
@@ -516,14 +521,15 @@ class NativePlaybackSession:
             try:
                 await asyncio.shield(close_task)
             except asyncio.CancelledError:
-                if not close_task.cancelled():
+                current_task = asyncio.current_task()
+                if not close_task.cancelled() or (current_task is not None and current_task.cancelling() > 0):
                     raise
                 # The stored task died cancelled (never requested by this
                 # caller); build a fresh one instead of surfacing a phantom
                 # cancellation that would poison every later close().
                 continue
             return True
-        return True
+        raise PlaybackUnavailable()
 
     def _idle(self) -> bool:
         """Whether the session holds no playback and may be closed.
@@ -531,7 +537,7 @@ class NativePlaybackSession:
         A halted queue never advances on its own, so it counts as idle: a
         voice connection must not be held open for it past the idle timeout.
         """
-        if self._current is not None:
+        if self._current is not None or self._next_entry is not None:
             return False
         if not self._queue:
             return True
@@ -539,6 +545,8 @@ class NativePlaybackSession:
 
     async def _finish_close(self, previous: Awaitable[object] | None) -> None:
         await self._wait_predecessor(previous)
+        while self._retained_tasks:
+            await asyncio.gather(*tuple(self._retained_tasks), return_exceptions=True)
         failed = False
         if self._owned():
             try:
@@ -579,17 +587,22 @@ class NativePlaybackSession:
         if entry.fallback_meta is not None:
             metadata = dict(entry.fallback_meta)
         else:
+            is_youtube = entry.fallback.kind is SourceKind.YOUTUBE
+            fallback_label = "YouTube" if is_youtube else entry.fallback.kind.value.title()
             metadata = {
-                "title": "YouTube video",
-                "artist": "YouTube",
+                "title": f"{fallback_label} video" if is_youtube else fallback_label,
+                "artist": fallback_label,
                 "album": None,
                 "duration": 0,
                 "image": None,
-                "share_url": f"https://www.youtube.com/watch?v={entry.fallback.identifier}",
+                "share_url": (
+                    f"https://www.youtube.com/watch?v={entry.fallback.identifier}"
+                    if is_youtube else None
+                ),
             }
         metadata.update(
             source=entry.fallback.kind.value,
-            quality="YouTube",
+            quality="YouTube" if entry.fallback.kind is SourceKind.YOUTUBE else entry.fallback.kind.value.title(),
             track_id=None,
             audio_resolution=None,
         )
@@ -754,7 +767,15 @@ class NativePlaybackSession:
                             )
                             self._started_at = time.monotonic()
                             if self._pause_on_start:
-                                self._voice_client.pause()
+                                try:
+                                    self._voice_client.pause()
+                                except Exception:
+                                    try:
+                                        self._voice_client.stop()
+                                    except Exception:
+                                        pass
+                                    self._source = None
+                                    raise
                                 self._paused = True
                                 self._paused_at = self._started_at
                             self._pause_on_start = False
@@ -763,6 +784,8 @@ class NativePlaybackSession:
                         if self._generation != generation:
                             return
                         failed = await completion
+                        if self._source is audio:
+                            self._source = None
             except Exception as error:  # noqa: BLE001 - sync voice errors follow the normal failure path
                 log.warning("Playback failed (%s)", type(error).__name__)
                 failed = True
@@ -780,7 +803,8 @@ class NativePlaybackSession:
                             self._retain_background_task(cleanup)
                             raise
                     finally:
-                        self._source = None
+                        if self._source is audio:
+                            self._source = None
             async with self._lock:
                 if generation != self._generation or self._closed:
                     return

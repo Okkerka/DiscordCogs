@@ -68,6 +68,8 @@ def _local_probe(
     managed_deno_version: str | None,
 ) -> tuple[list[str], str | None, bool]:
     """Run filesystem/metadata probes off the event loop and format their lines."""
+    from ..providers.extractor_worker import MIN_YT_DLP_VERSION
+
     nacl_ready, dave_ready = _voice_runtime()
     if deno_locator is None:
         youtube_version, deno_ready = _youtube_readiness()
@@ -81,7 +83,7 @@ def _local_probe(
         f"DAVE: {_voice_status(_version('davey'), dave_ready)}",
         (
             f"yt-dlp: {_safe_version(youtube_version) if youtube_version else 'missing or outdated'} "
-            f"({'ready' if youtube_version else 'requires 2026.8.19 or newer'})"
+            f"({'ready' if youtube_version else f'requires {MIN_YT_DLP_VERSION} or newer'})"
         ),
         f"YouTube EJS: {_version('yt-dlp-ejs') or 'missing; install/update cog requirements'}",
         (

@@ -11,9 +11,6 @@ from .embeds import display_duration, source_link_label
 if TYPE_CHECKING:
     from ..domain.models import TrackMeta
 
-_NOTICE_TIMEOUT = 120.0
-
-
 class NoticeView(discord.ui.LayoutView):
     """A compact Components V2 card matching the queue and player panels."""
 
@@ -25,7 +22,7 @@ class NoticeView(discord.ui.LayoutView):
         image: str | None = None,
         image_alt: str = "Album art",
     ) -> None:
-        super().__init__(timeout=_NOTICE_TIMEOUT)
+        super().__init__(timeout=None)
         self.text = clamp_text(text, 4_000)
         container = discord.ui.Container(accent_colour=accent)
         display = discord.ui.TextDisplay(self.text)

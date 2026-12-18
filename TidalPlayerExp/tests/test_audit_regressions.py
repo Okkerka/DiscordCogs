@@ -1,0 +1,314 @@
+"""Targeted regression tests for the full-cog audit fixes."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+import pytest
+
+from TidalPlayerExp.domain.candidates import NormalizedCandidate
+from TidalPlayerExp.domain.matching import (
+    _identity_from_normalized,
+    _video_identity,
+    select_best_tidal_track,
+)
+from TidalPlayerExp.domain.media_hosts import (
+    BLOCKED,
+    classify_media_host,
+    has_control_char,
+    validate_media_url,
+)
+from TidalPlayerExp.playback.ffmpeg import _StderrReader
+from TidalPlayerExp.playback.models import PlaybackSnapshot
+from TidalPlayerExp.playback.session import NativePlaybackSession
+from TidalPlayerExp.providers.tidal_handler import TidalHandler
+from TidalPlayerExp.providers.tidal_source import TidalSourceResolver, _codec_hint
+from TidalPlayerExp.providers.tokens import TokenSnapshot
+from TidalPlayerExp.providers.urls import MalformedProviderURL, parse_provider_url
+from TidalPlayerExp.tests.test_native_session import Factory, Resolver, Voice, entry
+from TidalPlayerExp.ui.queue import QueueView
+
+
+# 1. domain/media_hosts.py
+@pytest.mark.parametrize(
+    "host",
+    [
+        "bücher.example",
+        "[[::1]]",
+        "example.com..",
+        "256.1",
+        "300.1",
+        "printer.localdomain",
+        "router.home.arpa",
+        "metadata.goog",
+    ],
+)
+def test_media_host_policy_blocks_bypass_forms(host: str) -> None:
+    assert classify_media_host(host) == BLOCKED
+
+
+def test_has_control_char_and_validate_media_url() -> None:
+    assert has_control_char("ok\nline") is True
+    assert has_control_char("ok\x00null") is True
+    assert has_control_char("normal title") is False
+    assert validate_media_url("https://cdn.example.com/track.mp3") == "https://cdn.example.com/track.mp3"
+    with pytest.raises(ValueError, match="Blocked"):
+        validate_media_url("https://127.0.0.1/track.mp3", allow_loopback=False)
+    with pytest.raises(ValueError):
+        validate_media_url("https://cdn.example.com/a\nb.mp3")
+
+
+# 2. providers/urls.py
+@pytest.mark.parametrize("query", ["Re:Zero", "Steins:Gate"])
+def test_colon_search_queries_return_none(query: str) -> None:
+    assert parse_provider_url(query) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://intranet/audio",
+        "https://[::1]/audio",
+        "https://example.com/" + "a" * 2050,
+    ],
+)
+def test_unsupported_or_oversized_https_urls_raise_without_cause(url: str) -> None:
+    with pytest.raises(MalformedProviderURL) as exc_info:
+        parse_provider_url(url)
+    assert exc_info.value.__cause__ is None
+
+
+# 3. domain/matching.py
+def test_matching_supports_multi_artist_featured_and_literal_titles() -> None:
+    track = SimpleNamespace(
+        id=1,
+        name="Collaboration",
+        artist=SimpleNamespace(name="Primary"),
+        artists=[SimpleNamespace(name="Primary"), SimpleNamespace(name="Guest")],
+        duration=180,
+    )
+    candidate = NormalizedCandidate("Collaboration", ("Primary", "Guest"), duration=180, source="spotify")
+    assert select_best_tidal_track(candidate, [track]) is track
+
+    assert _video_identity("Artist feat. X - Song", "artist feat x song") == "artist song"
+    assert _identity_from_normalized("remix") == "remix"
+
+
+# 4. providers/tokens.py
+def test_token_snapshot_rejects_bool_expiry_time() -> None:
+    base = {
+        "token_type": "Bearer",
+        "access_token": "tok-a",
+        "refresh_token": "tok-r",
+    }
+    assert TokenSnapshot.from_mapping({**base, "expiry_time": True}) is None
+    assert TokenSnapshot.from_mapping({**base, "expiry_time": False}) is None
+    bool_snap = TokenSnapshot("Bearer", "tok-a", "tok-r", True)  # type: ignore[arg-type]
+    assert bool_snap.is_complete is False
+
+
+# 5. providers/tidal_source.py
+def test_tidal_source_rejects_loopback_and_parses_rfc6381_codec() -> None:
+    assert TidalSourceResolver._source("https://127.0.0.1/stream.flac") is None
+    resolved = TidalSourceResolver._source("https://cdn.tidal.com/stream.flac", codec="mp4a.40.2", sample_rate=44100)
+    assert resolved is not None
+    assert resolved.codec == "aac"
+    assert _codec_hint("mp4a.40.2") == "aac"
+    assert _codec_hint("flac") == "flac"
+
+
+# 6. playback/ffmpeg.py
+def test_stderr_reader_clear_reason_discards_stale_tail() -> None:
+    reader = _StderrReader(None)
+    reader.reason = "network_timeout"
+    assert reader._reason_epoch == 0
+    reader.clear_reason()
+    assert reader.reason is None
+    assert reader._reason_epoch == 1
+
+    # Also verify a buffered partial token before clear_reason() cannot join a
+    # subsequent chunk to produce a stale failure category.
+    class _ChunkedStream(io.RawIOBase):
+        def __init__(self, first: bytes, second: bytes, gate: asyncio.Event | None = None) -> None:
+            self._chunks = [first, second]
+            self.index = 0
+            self.clear_done = __import__("threading").Event()
+            self.first_read = __import__("threading").Event()
+
+        def read1(self, _size: int = -1) -> bytes:
+            if self.index == 0:
+                self.index = 1
+                return self._chunks[0]
+            if self.index == 1:
+                self.first_read.set()
+                self.clear_done.wait(timeout=2.0)
+                self.index = 2
+                return self._chunks[1]
+            return b""
+
+        def read(self, size: int = -1) -> bytes:
+            return self.read1(size)
+
+    stream = _ChunkedStream(b"connection ", b"timed out\n")
+    live_reader = _StderrReader(stream)  # type: ignore[arg-type]
+    assert stream.first_read.wait(timeout=2.0)
+    live_reader.clear_reason()
+    stream.clear_done.set()
+    live_reader.finish()
+    assert live_reader.reason is None
+
+
+# 7. playback/session.py
+@pytest.mark.asyncio
+async def test_session_not_idle_with_parked_next_entry_and_skip_fires_queue_ended() -> None:
+    ended = asyncio.Event()
+    ended_previous = []
+
+    class Events:
+        async def track_started(self, _guild_id, _entry):
+            pass
+
+        async def track_failed(self, _guild_id, _entry, _reason):
+            pass
+
+        async def queue_ended(self, _guild_id, previous):
+            ended_previous.append(previous)
+            ended.set()
+
+    voice = Voice()
+    session = NativePlaybackSession(1, voice, Resolver(), Factory(), Events())
+    parked = entry(10)
+    session._next_entry = parked
+    assert session._idle() is False
+
+    assert await session.skip() is True
+    await asyncio.wait_for(ended.wait(), timeout=2.0)
+    assert ended_previous == [parked]
+    await session.close()
+
+
+# 8. providers/tidal_handler.py
+@pytest.mark.asyncio
+async def test_tidal_logout_cancels_inflight_login_check_cleanly() -> None:
+    handler = TidalHandler(SimpleNamespace(), SimpleNamespace(logout=AsyncMock()))
+    started = __import__("threading").Event()
+    release = __import__("threading").Event()
+
+    def slow_check() -> bool:
+        started.set()
+        release.wait(timeout=2.0)
+        return True
+
+    handler.session = SimpleNamespace(check_login=slow_check)
+    login_task = asyncio.create_task(handler.is_logged_in())
+    try:
+        for _ in range(50):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        await handler.logout()
+        result = await asyncio.wait_for(login_task, timeout=2.0)
+        assert result is False
+    finally:
+        release.set()
+        await handler.unload()
+
+
+# 9. ui/controller.py & ui/queue.py
+@pytest.mark.asyncio
+async def test_controller_message_check_and_queue_view_rollback(cog) -> None:
+    active_msg = SimpleNamespace(id=101)
+    stale_msg = SimpleNamespace(id=999)
+    guild = SimpleNamespace(id=1)
+    cog._controller_messages[1] = active_msg
+
+    assert cog.is_active_controller_message(SimpleNamespace(guild=guild, message=active_msg)) is True
+    assert cog.is_active_controller_message(SimpleNamespace(guild=guild, message=stale_msg)) is False
+
+    # QueueView rolls back snapshot/page on transient HTTPException and stops on cog_unload.
+    first_entries = tuple(entry(i) for i in range(1, 13))
+    snap_page0 = PlaybackSnapshot(None, first_entries, False, 1)
+    snap_page1 = PlaybackSnapshot(None, first_entries + (entry(99),), False, 1)
+    cog.backend = SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(snapshot=lambda: snap_page1)),
+        close=AsyncMock(),
+    )
+    view = QueueView(cog, 1, snap_page0, page=0)
+    cog._queue_views.add(view)
+
+    response = SimpleNamespace(status=503, reason="Service Unavailable")
+    http_err = discord.HTTPException(response, "transient error")
+    interaction = SimpleNamespace(
+        response=SimpleNamespace(is_done=lambda: True, defer=AsyncMock()),
+        edit_original_response=AsyncMock(side_effect=http_err),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await view._update(interaction, page_delta=1)
+    assert view.page == 0
+    assert view.snapshot is snap_page0
+
+    await cog.cog_unload()
+    assert view.is_finished() is True
+
+
+# 10. commands.py & tidalplayer.py
+@pytest.mark.asyncio
+async def test_volume_reports_saved_value_when_idle(cog) -> None:
+    guild = SimpleNamespace(id=77)
+    await cog.config.guild(guild).volume.set(65)
+    cog.backend = SimpleNamespace(get=AsyncMock(return_value=None))
+    ctx = SimpleNamespace(
+        guild=guild,
+        interaction=None,
+        author=SimpleNamespace(id=5, voice=None),
+        send=AsyncMock(),
+    )
+    await cog.volume_command(ctx, None)
+    assert "65%" in ctx.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_tnowplaying_rejects_member_outside_bot_vc(cog) -> None:
+    current = entry(1)
+    session = SimpleNamespace(snapshot=lambda: PlaybackSnapshot(current, (), False, 22))
+    cog.backend = SimpleNamespace(get=AsyncMock(return_value=session))
+    ctx = SimpleNamespace(
+        guild=SimpleNamespace(id=1),
+        channel=SimpleNamespace(send=AsyncMock()),
+        author=SimpleNamespace(id=5, voice=SimpleNamespace(channel=SimpleNamespace(id=99))),
+        interaction=None,
+        send=AsyncMock(),
+    )
+    await cog.tnowplaying(ctx)
+    assert "voice channel" in ctx.send.await_args.args[0].lower()
+    ctx.channel.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_spotify_revoked_oauth_falls_back_to_client_credentials(cog) -> None:
+    cog.bot.get_shared_api_tokens = AsyncMock(
+        return_value={"client_id": "cid", "client_secret": "csec", "refresh_token": "revoked"}
+    )
+    module = __import__(cog.__class__.__module__, fromlist=["unused"])
+    fake_oauth = SimpleNamespace(validate_token=MagicMock(side_effect=RuntimeError("revoked")))
+    fallback_client = object()
+
+    async def run_now(_handler, func, timeout=15.0):
+        return func()
+
+    with (
+        patch.object(type(cog), "_new_spotify_oauth", return_value=fake_oauth),
+        patch.object(module, "MemoryCacheHandler", return_value=object()),
+        patch.object(module, "SpotifyClientCredentials", return_value=object()),
+        patch.object(module.spotipy, "Spotify", return_value=fallback_client),
+        patch.object(type(cog.tidal), "_run_blocking", new=run_now),
+    ):
+        await cog._initialize_spotify_locked()
+
+    assert cog.sp is fallback_client
+    assert cog._spotify_auth_manager is None

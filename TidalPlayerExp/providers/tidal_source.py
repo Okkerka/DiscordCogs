@@ -6,11 +6,13 @@ import asyncio
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from ..domain.media_hosts import validate_media_url
 from ..playback.errors import PlaybackUnavailable, SourceResolutionError
 from ..playback.interfaces import SourceLeases, SourceResolver
 from ..playback.models import ResolvedSource, SourceKind, SourceReference
 
 _FAILED = object()
+_MISSING_STREAM = object()
 _PROVIDER_TIMEOUT = 20.0
 _KNOWN_CODECS = {
     "aac": "aac",
@@ -55,7 +57,7 @@ def _positive_int(value: object) -> int | None:
 def _codec_hint(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    return _KNOWN_CODECS.get(value.strip().casefold())
+    return _KNOWN_CODECS.get(value.strip().casefold().split(".", 1)[0])
 
 
 def _manifest_details(track: Any) -> tuple[tuple[object, ...], object, object]:
@@ -124,8 +126,9 @@ class TidalSourceResolver:
         if not isinstance(url, str):
             return None
         try:
+            safe_url = validate_media_url(url, allow_loopback=False, strict_port=True)
             return ResolvedSource(
-                url,
+                safe_url,
                 {},
                 codec=_codec_hint(codec),
                 sample_rate=_positive_int(sample_rate),
@@ -143,15 +146,33 @@ class TidalSourceResolver:
 
         duration = _safe_attribute(track, "duration")
         codec = _safe_attribute(track, "codec")
-        get_url = _safe_attribute(track, "get_url")
-        if callable(get_url):
-            url = await self._provider_call(get_url)
-            if url is not _FAILED:
-                source = self._source(url, codec=codec, duration=duration)
-                if source is not None:
-                    return source
+        details: object = _FAILED
+        missing_stream = False
+        get_stream = _safe_attribute(track, "get_stream")
+        if callable(get_stream):
+            def _try_manifest() -> object:
+                try:
+                    return _manifest_details(track)
+                except AttributeError:
+                    return _MISSING_STREAM
 
-        details = await self._provider_call(lambda: _manifest_details(track))
+            details = await self._provider_call(_try_manifest)
+            if details is _MISSING_STREAM:
+                missing_stream = True
+                details = _FAILED
+        else:
+            missing_stream = True
+
+        if missing_stream:
+            get_url = _safe_attribute(track, "get_url")
+            if callable(get_url):
+                url = await self._provider_call(get_url)
+                if url is not _FAILED:
+                    source = self._source(url, codec=codec, duration=duration)
+                    if source is not None:
+                        return source
+            return None
+
         if details is _FAILED or not isinstance(details, tuple) or len(details) != 3:
             return None
         urls, manifest_codec, sample_rate = details
@@ -218,9 +239,10 @@ class CompositeSourceResolver:
         self._attachment_leases = attachments if isinstance(attachments, SourceLeases) else None
         self._closing_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._closing_started = False
 
     async def resolve(self, reference: SourceReference) -> ResolvedSource:
-        if self._closed or self._closing_task is not None:
+        if self._closed or self._closing_started or self._closing_task is not None:
             raise PlaybackUnavailable()
         if not isinstance(reference, SourceReference):
             raise SourceResolutionError()
@@ -245,6 +267,7 @@ class CompositeSourceResolver:
             self._attachment_leases.release(reference)
 
     async def close(self) -> None:
+        self._closing_started = True
         if self._closed:
             return
         task = self._closing_task

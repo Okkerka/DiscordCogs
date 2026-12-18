@@ -12,10 +12,10 @@ from .candidates import NormalizedCandidate
 
 _OFFICIAL_MARKERS = frozenset({"official", "audio", "video", "lyrics", "visualizer", "hd", "4k"})
 _OFFICIAL_MUSIC_VIDEO_RE = re.compile(r"\bofficial music video\b")
-# Feature credits are billing metadata, not part of the recording identity. The
-# text is already normalized here, so "feat." has become "feat" and the clause
-# always runs to the end of the string.
+# Feature credits inside parentheticals/brackets or trailing a single field.
+_PAREN_FEAT_RE = re.compile(r"[\(\[]\s*(?:feat|ft|featuring)\b\.?[^\)\]]*[\)\]]", re.IGNORECASE)
 _FEAT_CLAUSE_RE = re.compile(r"\b(?:feat|ft|featuring)\b.*$")
+_TITLE_SEPARATOR_RE = re.compile(r"\s[-–—]\s")
 _RECORDING_VARIANT_PHRASES = (
     "sped up", "slowed down", "cover", "remix", "live", "karaoke",
     "instrumental", "nightcore", "slowed", "reverb", "remastered",
@@ -56,6 +56,20 @@ def _artist(track: Any) -> str:
     return str(getattr(getattr(track, "artist", None), "name", "") or "")
 
 
+def _all_artists(track: Any) -> tuple[str, ...]:
+    artists = getattr(track, "artists", None)
+    if isinstance(artists, Iterable) and not isinstance(artists, (str, bytes)):
+        names = tuple(
+            str(name)
+            for item in artists
+            if (name := getattr(item, "name", None))
+        )
+        if names:
+            return names
+    primary = _artist(track)
+    return (primary,) if primary else ()
+
+
 def _variants_from_normalized(normalized: str) -> frozenset[str]:
     return frozenset(
         _VARIANT_ALIASES.get(match.group(1), match.group(1))
@@ -74,10 +88,31 @@ def _variants_match(left: frozenset[str], right: frozenset[str]) -> bool:
 
 def _identity_from_normalized(normalized: str) -> str:
     """Strip version, feature, and official markers from normalized text."""
-    normalized = _VARIANT_RE.sub(" ", normalized)
-    normalized = _OFFICIAL_MUSIC_VIDEO_RE.sub(" ", normalized)
-    normalized = _FEAT_CLAUSE_RE.sub(" ", normalized)
-    return " ".join(word for word in normalized.split() if word not in _OFFICIAL_MARKERS)
+    stripped = _VARIANT_RE.sub(" ", normalized)
+    stripped = _OFFICIAL_MUSIC_VIDEO_RE.sub(" ", stripped)
+    stripped = _FEAT_CLAUSE_RE.sub(" ", stripped)
+    cleaned = " ".join(word for word in stripped.split() if word not in _OFFICIAL_MARKERS)
+    if cleaned:
+        return cleaned
+    # Literal titles like "Live", "Video", "Audio", or "Remix" would otherwise
+    # vanish completely; fall back to the normalized text so they remain matchable.
+    return normalized
+
+
+def _video_identity(raw_title: str, normalized_title: str) -> str:
+    """Strip feature credits without erasing the song title after 'Artist feat. X - Title'."""
+    without_paren_feat = _PAREN_FEAT_RE.sub(" ", raw_title)
+    parts = _TITLE_SEPARATOR_RE.split(without_paren_feat)
+    if len(parts) >= 2:
+        cleaned_parts = [
+            _identity_from_normalized(norm_part)
+            for part in parts
+            if (norm_part := _normalize(part))
+        ]
+        joined = " ".join(part for part in cleaned_parts if part)
+        if joined:
+            return joined
+    return _identity_from_normalized(_normalize(without_paren_feat) or normalized_title)
 
 
 def _identity_title(value: str) -> str:
@@ -142,7 +177,7 @@ def select_confident_youtube_tidal_track(
     normalized_video_title = _normalize(video_title)
     if not normalized_video_title:
         return None
-    video_identity = _identity_from_normalized(normalized_video_title)
+    video_identity = _video_identity(video_title, normalized_video_title)
     video_variants = _variants_from_normalized(normalized_video_title)
     video_tokens = _tokens(normalized_video_title)
     normalized_channel = _normalize(channel)
@@ -209,7 +244,10 @@ def select_best_tidal_track(query: str | NormalizedCandidate, tracks: Iterable[A
             continue
         artist = _normalize(_artist(track))
         if structured:
-            if not artist or structured_artist_tokens != _artist_tokens_from_normalized(artist):
+            track_artist_tokens: set[str] = set()
+            for name in _all_artists(track):
+                track_artist_tokens |= _artist_tokens(name)
+            if not track_artist_tokens or structured_artist_tokens != track_artist_tokens:
                 continue
             if not _variants_match(structured_variants, _variants_from_normalized(title)):
                 continue
@@ -229,7 +267,8 @@ def select_best_tidal_track(query: str | NormalizedCandidate, tracks: Iterable[A
                 # Featured artists are billing metadata; matching on the primary
                 # credit keeps "Artist A feat. Artist B" reachable from a query
                 # that only names Artist A.
-                if not (artist and _primary_artist_tokens_from_normalized(artist) <= query_tokens):
+                primary_tokens = _primary_artist_tokens_from_normalized(artist) if artist else set()
+                if not (primary_tokens and primary_tokens <= query_tokens):
                     continue
             score_title = title
         title_score = fuzz.token_set_ratio(normalized_query, score_title)

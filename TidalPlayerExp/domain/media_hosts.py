@@ -11,30 +11,40 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import unicodedata
 from typing import Final
+from urllib.parse import urlsplit
 
 PUBLIC: Final = "public"
 LOOPBACK: Final = "loopback"
 BLOCKED: Final = "blocked"
 
-_LOCAL_SUFFIXES: Final = (".local", ".internal")
+_LOCAL_SUFFIXES: Final = (".local", ".internal", ".localdomain", ".home.arpa")
+_BLOCKED_HOSTS: Final = frozenset({"metadata.goog"})
 _HOSTNAME: Final = re.compile(
-    r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z"
+    r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z0-9-]*[a-z][a-z0-9-]*)\Z"
 )
+_HEX_PART: Final = re.compile(r"0[xX][0-9a-fA-F]+\Z")
+_OCTAL_PART: Final = re.compile(r"0[0-7]+\Z")
+_DEC_PART: Final = re.compile(r"[0-9]+\Z")
+
+
+def has_control_char(value: str) -> bool:
+    """Return True if *value* contains any Unicode control character (category Cc)."""
+    return any(unicodedata.category(character) == "Cc" for character in value)
 
 
 def _legacy_number(part: str) -> int | None:
     """Parse one component the way ``inet_aton`` does: decimal, hex, or octal."""
     if not part:
         return None
-    try:
-        if part.lower().startswith("0x"):
-            return int(part, 16)
-        if part.startswith("0") and len(part) > 1:
-            return int(part, 8)
+    if _HEX_PART.fullmatch(part):
+        return int(part, 16)
+    if _OCTAL_PART.fullmatch(part):
+        return int(part, 8)
+    if _DEC_PART.fullmatch(part):
         return int(part, 10)
-    except ValueError:
-        return None
+    return None
 
 
 def _legacy_ipv4(host: str) -> ipaddress.IPv4Address | None:
@@ -98,12 +108,20 @@ def classify_media_host(hostname: str) -> str:
     legitimate pattern for the FFmpeg boundary, while the provider resolver
     must never talk to the local network.
     """
-    host = hostname.strip("[]").casefold().rstrip(".")
-    if not host:
+    if not isinstance(hostname, str) or not hostname or not hostname.isascii():
+        return BLOCKED
+    if hostname.startswith("[") or hostname.endswith("]"):
+        if not (hostname.startswith("[") and hostname.endswith("]") and hostname.count("[") == 1 and hostname.count("]") == 1):
+            return BLOCKED
+        host = hostname[1:-1]
+    else:
+        host = hostname
+    host = host.lower().removesuffix(".")
+    if not host or host.endswith("."):
         return BLOCKED
     if host == "localhost" or host.endswith(".localhost"):
         return LOOPBACK
-    if host.endswith(_LOCAL_SUFFIXES):
+    if host in _BLOCKED_HOSTS or host.endswith(_LOCAL_SUFFIXES):
         return BLOCKED
     address = _ip_literal(host)
     if address is not None:
@@ -128,3 +146,44 @@ def classify_media_host(hostname: str) -> str:
     if _HOSTNAME.fullmatch(host) is None:
         return BLOCKED
     return PUBLIC
+
+
+def validate_media_url(
+    value: object,
+    *,
+    limit: int | None = None,
+    allow_loopback: bool = False,
+    allow_http: bool = False,
+    strict_port: bool = True,
+) -> str:
+    """Validate an outbound media URL against control chars, credentials, and host policy."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or (limit is not None and len(value) > limit)
+        or "\\" in value
+        or any(char.isspace() for char in value)
+        or has_control_char(value)
+    ):
+        raise ValueError("Invalid media URL")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+        hostname = parts.hostname
+    except (TypeError, ValueError):
+        raise ValueError("Invalid media URL") from None
+    scheme = parts.scheme.lower()
+    allowed_schemes = {"https", "http"} if allow_http else {"https"}
+    if (
+        scheme not in allowed_schemes
+        or not hostname
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError("Invalid media URL")
+    if strict_port and scheme == "https" and port not in (None, 443):
+        raise ValueError("Invalid media URL")
+    classification = classify_media_host(hostname)
+    if classification == PUBLIC or (allow_loopback and classification == LOOPBACK):
+        return value
+    raise ValueError("Blocked media host")

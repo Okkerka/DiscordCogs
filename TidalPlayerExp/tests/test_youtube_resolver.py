@@ -270,7 +270,7 @@ async def test_resolve_uses_canonical_url_explicit_deno_and_safe_child_environme
         "--force-ipv4",
         "--no-playlist",
         "--format",
-        "bestaudio[acodec!=none]/bestaudio/best",
+        "bestaudio[acodec!=none][vcodec=none]/bestaudio[acodec!=none]/bestaudio",
         "--print",
         '{"url":%(url)j,"http_headers":%(http_headers)j,"acodec":%(acodec)j,"vcodec":%(vcodec)j,"asr":%(asr)j,"audio_channels":%(audio_channels)j,"duration":%(duration)j,"available_at":%(available_at)j}',
         f"https://www.youtube.com/watch?v={VIDEO_ID}",

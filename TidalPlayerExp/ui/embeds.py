@@ -21,7 +21,7 @@ _SOURCE_LABELS = {
 
 
 class Messages:
-    ERROR_NO_TIDALAPI = "tidalapi not installed. Run: `[p]pipinstall tidalapi`"
+    ERROR_NO_TIDALAPI = "tidalapi not installed. Run: `pipinstall tidalapi`"
     ERROR_NOT_AUTHENTICATED = (
         "Not authenticated with Tidal. The bot owner must complete the OAuth flow "
         "(device code auth) before playback is available."
@@ -42,12 +42,12 @@ class Messages:
     ERROR_TIMEOUT = "Selection timed out."
     ERROR_FETCH_FAILED = "Could not fetch playlist."
     ERROR_NO_SPOTIFY = (
-        "Spotify not configured. Use `[p]setup spotify` to set app credentials."
+        "Spotify not configured. Use `setup spotify` to set app credentials."
     )
-    ERROR_NOT_USER_PLAYLIST = "That playlist is not a user-owned playlist. Use `[p]tplaylist list` to see your playlists."
+    ERROR_NOT_USER_PLAYLIST = "That playlist is not a user-owned playlist. Use `tplaylist list` to see your playlists."
     ERROR_PLAYLIST_WRITE_FAILED = "Playlist operation failed."
     ERROR_BATCH_IN_PROGRESS = (
-        "A playlist import is already running. Use `[p]remove all` before starting another."
+        "A playlist import is already running. Use `remove all` before starting another."
     )
 
 
@@ -90,9 +90,9 @@ def success_embed(message: str) -> discord.Embed:
 
 def make_queue_embed(meta: TrackMeta, *, title: str = "Song added to the queue") -> discord.Embed:
     """Compact embed shown when a track is added to the queue."""
-    track_title = escape_display(meta.get("title") or "Unknown track", 512)
-    artist = escape_display(meta.get("artist") or "Unknown artist")
-    album = escape_display(meta.get("album") or "")
+    track_title = escape_display(meta.get("title"), 512) or "Unknown track"
+    artist = escape_display(meta.get("artist")) or "Unknown artist"
+    album = escape_display(meta.get("album"))
     duration = display_duration(meta)
     share_url = safe_display_url(meta.get("share_url"))
 
