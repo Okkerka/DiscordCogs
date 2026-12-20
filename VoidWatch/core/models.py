@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .arbi_data import ARBI_TIERS, CAMBION_STATES, DUVIRI_STATES, INVASION_REWARD_LABELS, VALLIS_STATES
-from .config_schema import DEFAULT_MIN_REMAINING_MINUTES
+from .config_schema import DEFAULT_MIN_REMAINING_MINUTES, SCHEMA_VERSION
 from .worldstate_data import (
     MISSION_TYPES,
     MODE_SHORT_LABELS,
@@ -687,6 +687,7 @@ class UserSettings:
 
     def to_config(self) -> dict[str, Any]:
         return {
+            "schema_version": SCHEMA_VERSION,
             "rules": [r.to_dict() for r in self.rules],
             "paused": self.paused,
             "dm_paused": self.dm_paused,

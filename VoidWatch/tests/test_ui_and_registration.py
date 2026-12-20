@@ -40,6 +40,7 @@ async def test_setup_registers_cog_and_dynamic_items(fake_bot, monkeypatch):
     # Verify commands collected from UserCommandsMixin and AdminCommandsMixin
     top_cmds = {cmd.name: cmd for cmd in instance.get_commands()}
     assert "voidwatch" in top_cmds
+    assert top_cmds["voidwatch"].fallback == "settings"
     assert {c.name for c in top_cmds["voidwatch"].commands} == {"now", "arbi", "reset"}
     assert "vwset" in top_cmds
     assert {c.name for c in top_cmds["vwset"].commands} == {
@@ -215,3 +216,45 @@ async def test_dashboard_editor_and_browser_payloads_and_interaction_check(cog, 
     browser.stop()
     extras_view.stop()
     recap_view.stop()
+
+
+@pytest.mark.asyncio
+async def test_voidwatch_command_reloads_persisted_settings(cog, fake_bot):
+    from VoidWatch.core.models import ArbitrationPrefs, ExtraAlertPrefs
+
+    u1 = fake_bot.make_user(44)
+    guild = fake_bot.make_guild(1, members={44: u1})
+    await cog._save_allowed_guilds({"1": {"required_role_id": None, "allowed_channel_ids": [], "custom_presets": {}}})
+
+    original = UserSettings(
+        user_id=44,
+        rules=[AlertRule(id="r99", name="SP Omnia", modes=("steel_path",), tiers=("Omnia",))],
+        extras=ExtraAlertPrefs(arbitration=ArbitrationPrefs(enabled=True, tiers=("S",), min_ve_per_min=12.0)),
+    )
+    await cog.save_user(original)
+    # Simulate stale/cold RAM cache while persisted Config still holds user's setup
+    cog.matcher.clear()
+    assert cog.matcher.get_user(44) is None
+
+    sent_views = []
+
+    async def _send(*args, **kwargs):
+        sent_views.append(kwargs.get("view"))
+        return SimpleNamespace(id=1)
+
+    ctx = SimpleNamespace(
+        guild=guild,
+        channel=SimpleNamespace(id=10),
+        author=u1,
+        interaction=None,
+        send=_send,
+    )
+    await cog.voidwatch.callback(cog, ctx)
+    reloaded = cog.matcher.get_user(44)
+    assert reloaded is not None
+    assert [r.name for r in reloaded.rules] == ["SP Omnia"]
+    assert reloaded.extras.arbitration.enabled is True
+    assert reloaded.extras.arbitration.min_ve_per_min == 12.0
+    assert sent_views and isinstance(sent_views[0], FissureDashboardView)
+    assert [r.name for r in sent_views[0].settings.rules] == ["SP Omnia"]
+    sent_views[0].stop()

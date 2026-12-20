@@ -71,7 +71,7 @@ class _GuardedPanelView(ui.LayoutView):
             or interaction.user.id != self.author_id
         ):
             await interaction.response.send_message(
-                "This panel belongs to another user or has expired. Run `/voidwatch` again.",
+                "This panel belongs to another user or has expired. Run `/voidwatch settings` again.",
                 ephemeral=True,
             )
             return False
@@ -117,7 +117,7 @@ class _GuardedPanelView(ui.LayoutView):
         )
         try:
             await send(
-                "Could not complete that action. Re-open `/voidwatch` and try again.",
+                "Could not complete that action. Re-open `/voidwatch settings` and try again.",
                 ephemeral=True,
             )
         except discord.HTTPException:

@@ -259,14 +259,18 @@ class VoidWatch(UserCommandsMixin, AdminCommandsMixin, commands.Cog):
         else:
             self._wake_event.clear()
 
-    async def get_or_create_user(self, user_id: int) -> UserSettings:
-        cached = self.matcher.get_user(user_id)
-        if cached is not None:
-            return cached
+    async def load_user(self, user_id: int) -> UserSettings:
+        """Read fresh user settings from Red Config and sync them into the matcher."""
         raw = await self.config.user_from_id(user_id).all()
         settings = UserSettings.from_config(user_id, raw)
         self.matcher.set_user(settings)
         return settings
+
+    async def get_or_create_user(self, user_id: int) -> UserSettings:
+        cached = self.matcher.get_user(user_id)
+        if cached is not None:
+            return cached
+        return await self.load_user(user_id)
 
     async def save_user(self, settings: UserSettings) -> None:
         self.matcher.set_user(settings)

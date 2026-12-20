@@ -53,7 +53,7 @@ class FissureSnoozeButton(
         until_ts = await cog.snooze_user(interaction.user.id, self.mins)
         await interaction.response.send_message(
             f"Warframe DMs snoozed until <t:{until_ts}:t> (<t:{until_ts}:R>). "
-            "Use `/voidwatch` inside an allowed server to manage or resume early.",
+            "Use `/voidwatch settings` inside an allowed server to manage or resume early.",
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -94,7 +94,7 @@ class FissurePauseButton(
         await cog.set_user_paused(interaction.user.id, True)
         await interaction.response.send_message(
             "All Warframe DM alerts are now **paused**. "
-            "Run `/voidwatch` inside an allowed server to resume.",
+            "Run `/voidwatch settings` inside an allowed server to resume.",
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

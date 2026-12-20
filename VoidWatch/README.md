@@ -52,7 +52,7 @@ VoidWatch/
 ## Commands
 
 ### User (Allowed Servers Only)
-- `/voidwatch` (`[p]voidwatch`, aliases: `vw`, `fissure`) — Open the interactive Components V2 alert dashboard (rules, World Alerts, Missed Recap, presets).
+- `/voidwatch settings` (prefix: `[p]voidwatch`, aliases: `vw`, `fissure`) — Open the interactive Components V2 alert dashboard (rules, World Alerts, Missed Recap, presets).
 - `/voidwatch now` — Browse currently active fissures from RAM cache (0 API calls).
 - `/voidwatch arbi` — View live Arbitration & upcoming S/A-tier schedule with estimated VE/min.
 - `/voidwatch reset` — Clear all saved rules and preferences.

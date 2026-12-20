@@ -18,7 +18,12 @@ if TYPE_CHECKING:
 class UserCommandsMixin:
     """Mixin providing server-only user alert setup and cache-browsing commands."""
 
-    @commands.hybrid_group(name="voidwatch", aliases=["vw", "fissure"], invoke_without_command=True)
+    @commands.hybrid_group(
+        name="voidwatch",
+        aliases=["vw", "fissure"],
+        invoke_without_command=True,
+        fallback="settings",
+    )
     @commands.guild_only()
     async def voidwatch(self: VoidWatch, ctx: commands.Context) -> None:
         """Open your VoidWatch DM alert dashboard (server-only)."""
@@ -32,8 +37,11 @@ class UserCommandsMixin:
             await self._reply_error(ctx, reason)
             return
 
+        if ctx.interaction is not None and hasattr(ctx, "defer"):
+            await ctx.defer(ephemeral=True)
+
         assert ctx.guild is not None
-        settings = await self.get_or_create_user(ctx.author.id)
+        settings = await self.load_user(ctx.author.id)
         settings.last_seen_eligible = int(time.time())
         await self.save_user(settings)
         max_rules = await self.config.max_rules_per_user()
@@ -67,6 +75,7 @@ class UserCommandsMixin:
             return
 
         assert ctx.guild is not None
+        await self.get_or_create_user(ctx.author.id)
         view = ActiveFissuresView(
             self,
             ctx.author.id,
@@ -97,6 +106,7 @@ class UserCommandsMixin:
             return
 
         assert ctx.guild is not None
+        await self.get_or_create_user(ctx.author.id)
         view = ActiveFissuresView(
             self,
             ctx.author.id,
