@@ -63,6 +63,20 @@ def _voice_status(version: str | None, ready: bool) -> str:
     return "missing (install/update cog requirements, then reload TidalPlayerExp)"
 
 
+def _is_davey_02_incompatible(davey_version: str | None, discord_version: str | None) -> bool:
+    """Return True when davey 0.2.x is paired with discord.py 2.7.0–2.7.1."""
+    if not davey_version or not discord_version:
+        return False
+    from ..providers.extractor_worker import _parse_version
+
+    try:
+        davey_tuple = _parse_version(davey_version)
+        discord_tuple = _parse_version(discord_version)
+    except ValueError:
+        return False
+    return (0, 2) <= davey_tuple < (1, 0) and (2, 7, 0) <= discord_tuple < (2, 7, 2)
+
+
 def _local_probe(
     deno_locator: Callable[[], str] | None,
     managed_deno_version: str | None,
@@ -75,12 +89,19 @@ def _local_probe(
         youtube_version, deno_ready = _youtube_readiness()
     else:
         youtube_version, deno_ready = _youtube_readiness(deno_locator=deno_locator)
+    discord_ver = _version("discord.py")
+    davey_ver = _version("davey")
+    dave_line = (
+        f"DAVE: {davey_ver} (incompatible with discord.py {discord_ver}; install davey>=0.1.0,<0.2 and restart Red)"
+        if dave_ready and _is_davey_02_incompatible(davey_ver, discord_ver)
+        else f"DAVE: {_voice_status(davey_ver, dave_ready)}"
+    )
     lines = [
         f"Python: {platform.python_version()}",
         f"Red: {_version('Red-DiscordBot') or 'unknown'}",
-        f"discord.py: {_version('discord.py') or 'unknown'}",
+        f"discord.py: {discord_ver or 'unknown'}",
         f"PyNaCl: {_voice_status(_version('PyNaCl'), nacl_ready)}",
-        f"DAVE: {_voice_status(_version('davey'), dave_ready)}",
+        dave_line,
         (
             f"yt-dlp: {_safe_version(youtube_version) if youtube_version else 'missing or outdated'} "
             f"({'ready' if youtube_version else f'requires {MIN_YT_DLP_VERSION} or newer'})"

@@ -845,3 +845,12 @@ def test_commands_use_app_commands_range_for_integer_slash_options() -> None:
     assert re.search(r"(?<!app_)commands\.Range\b", src) is None
     assert "app_commands.Range[int, 0, 150]" in src
     assert "app_commands.Range[int, 1]" in src
+
+
+def test_info_json_pins_davey_below_0_2() -> None:
+    import json
+    from pathlib import Path
+
+    info_path = Path(__file__).resolve().parents[1] / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    assert "davey>=0.1.0,<0.2" in info["requirements"]
