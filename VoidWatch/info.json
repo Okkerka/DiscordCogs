@@ -1,0 +1,13 @@
+{
+    "author": ["Okkerka"],
+    "name": "VoidWatch",
+    "short": "DM-only Warframe Void Fissure, Arbitration, and world alerts gated by allowed Discord servers.",
+    "description": "High-efficiency Warframe DM-only alerter covering Void Fissures, Arbitrations (with arbi.guide / browse.wf tiers & estimated Vitus Essence/min), Rare Invasions, Baro Ki'Teer, and Open-World/Duviri cycles. Features strict allowed-server gating (with optional role/channel locks and custom server presets), expiry-aligned adaptive polling with ETag caching + DE worldState.php fallback, inverted-index rule matching, quiet hours, missed-alert recap, auto-test DM on first rule, and zero-RAM persistent DynamicItem DM controls (Snooze, Mute Rule, Pause).",
+    "install_msg": "Loaded VoidWatch. Before users can configure alerts, add at least one allowed server inside that server using `[p]vwset addserver`. Enable slash commands with `[p]slash enablecog VoidWatch` and run `[p]slash sync`.",
+    "requirements": [],
+    "tags": ["warframe", "fissures", "arbitration", "alerts", "dm", "gaming"],
+    "min_bot_version": "3.5.24",
+    "min_python_version": [3, 11, 0],
+    "end_user_data_statement": "Stores per-user Discord IDs, alert rules, world-alert preferences (Arbitrations, Invasions, Baro, Cycles), pause/snooze/rule-mute timestamps, DM style preference, quiet hours settings, last-seen eligible timestamp, and consecutive DM failure counters. Also stores owner-configured allowed guild IDs, optional required role/channel IDs, custom server presets, and temporary active fissure/world-event deduplication IDs. Temporary missed-alert recap entries are kept in memory only. User deletion requests (`red_delete_data_for_user`) remove all persisted and in-memory user-scoped records.",
+    "type": "COG"
+}
