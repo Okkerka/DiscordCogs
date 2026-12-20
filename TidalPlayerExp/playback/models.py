@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import cast
 from urllib.parse import urlsplit
 
+from ..domain.identity import recording_signature
 from ..domain.models import TrackMeta
 from ..domain.public_audio_urls import (
     canonical_public_audio_url,
@@ -205,6 +206,7 @@ class PlaybackEntry:
     fallback_meta: TrackMeta | None = None
     start_time: float = 0.0
     replaces_entry_id: str | None = None
+    signature: str = field(default="", init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.start_time, (int, float)) or isinstance(self.start_time, bool) or not math.isfinite(self.start_time) or self.start_time < 0:
@@ -229,6 +231,11 @@ class PlaybackEntry:
             if copied_fallback is None:
                 raise ValueError("Playback fallback metadata is invalid")
             object.__setattr__(self, "fallback_meta", cast(TrackMeta, MappingProxyType(copied_fallback)))
+        object.__setattr__(
+            self,
+            "signature",
+            recording_signature(copied_meta.get("title"), copied_meta.get("artist")),
+        )
 
 
 @dataclass(frozen=True, slots=True)

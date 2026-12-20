@@ -29,6 +29,8 @@ from typing import IO, Literal, TypeVar
 
 import aiohttp
 
+from ..providers.extractor_worker import child_env
+
 DENO_VERSION = "2.9.6"
 _CHUNK = 256 * 1024
 _BINARY_LIMIT = 256 * 1024 * 1024
@@ -131,10 +133,6 @@ def _platform_bundle() -> _Bundle:
             deno_size, deno_digest, "zip", f"deno{suffix}",
         ),
     )
-
-
-def _regular(path: Path) -> bool:
-    return not path.is_symlink() and path.is_file()
 
 
 def _plain(path: Path, *, directory: bool) -> bool:
@@ -268,7 +266,7 @@ async def _probe(executable: Path, *args: str) -> bytes:
             process = await asyncio.create_subprocess_exec(
                 str(executable), *args, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                env={**os.environ, "DENO_NO_UPDATE_CHECK": "1"},
+                env=child_env({"DENO_NO_UPDATE_CHECK": "1"}),
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             assert process.stdout is not None
@@ -499,12 +497,19 @@ class ManagedRuntime:
                     digest.update(data)
                     handle.write(data)
 
+                pending = bytearray()
                 with path.open("xb") as output:
                     async for chunk in response.content.iter_chunked(_CHUNK):
                         total += len(chunk)
                         if total > asset.size:
                             raise RuntimeRepairError("download_size")
-                        await asyncio.to_thread(_write_chunk, output, chunk)
+                        pending.extend(chunk)
+                        if len(pending) >= 2 * 1024 * 1024:
+                            batch = bytes(pending)
+                            pending.clear()
+                            await asyncio.to_thread(_write_chunk, output, batch)
+                    if pending:
+                        await asyncio.to_thread(_write_chunk, output, bytes(pending))
                 if total != asset.size:
                     raise RuntimeRepairError("download_size")
             return digest.hexdigest()
@@ -522,7 +527,7 @@ class ManagedRuntime:
         marker: Path | None = None
         try:
             bundle = _platform_bundle()
-            active = self._active()
+            active = await asyncio.to_thread(self._active)
             if active and all(active[1].get(key) == value for key, value in bundle.identity().items()):
                 generation, metadata = active
 
@@ -546,11 +551,27 @@ class ManagedRuntime:
                     except RuntimeRepairError:
                         pass  # An explicit repair replaces a matching but broken installation.
             root = self.directory
-            if root.exists() and not _plain(root, directory=True):
-                raise RuntimeRepairError("activation_failed")
-            root.mkdir(parents=True, exist_ok=True)
-            stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
+
+            def _prepare_stage() -> Path:
+                if root.exists() and not _plain(root, directory=True):
+                    raise RuntimeRepairError("activation_failed")
+                root.mkdir(parents=True, exist_ok=True)
+                return Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
+
+            stage = await asyncio.to_thread(_prepare_stage)
             metadata = bundle.identity()
+
+            async def _fetch_tool(session: aiohttp.ClientSession, tool: str, asset: _Asset) -> tuple[str, str, str]:
+                archive = stage / f"{tool}.download"
+                archive_sha256 = await self._download(session, asset, archive)
+                filename = tool + (".exe" if asset.binary_member.endswith(".exe") else "")
+                destination = stage / filename
+                digest = await _worker(partial(
+                    _extract, asset, archive, destination, archive_sha256=archive_sha256,
+                ))
+                await asyncio.to_thread(archive.unlink)
+                return tool, filename, digest
+
             async with aiohttp.ClientSession(
                 # Bound stalls, not total duration: a large archive on a slow
                 # link must still make progress instead of dying at a fixed cap.
@@ -561,29 +582,36 @@ class ManagedRuntime:
                 ),
                 auto_decompress=False, trust_env=False,
             ) as session:
-                for tool, asset in (("ffmpeg", bundle.ffmpeg), ("deno", bundle.deno)):
-                    archive = stage / f"{tool}.download"
-                    archive_sha256 = await self._download(session, asset, archive)
-                    filename = tool + (".exe" if asset.binary_member.endswith(".exe") else "")
-                    destination = stage / filename
-                    digest = await _worker(partial(
-                        _extract, asset, archive, destination, archive_sha256=archive_sha256,
-                    ))
-                    archive.unlink()
-                    metadata[tool] = filename
-                    metadata[tool + "_sha256"] = digest
+                try:
+                    async with asyncio.TaskGroup() as tg:
+                        ffmpeg_task = tg.create_task(_fetch_tool(session, "ffmpeg", bundle.ffmpeg))
+                        deno_task = tg.create_task(_fetch_tool(session, "deno", bundle.deno))
+                    results = (ffmpeg_task.result(), deno_task.result())
+                except* RuntimeRepairError as group:
+                    raise group.exceptions[0] from None
+            for tool, filename, digest in results:
+                metadata[tool] = filename
+                metadata[tool + "_sha256"] = digest
             await _validate(stage / metadata["ffmpeg"], stage / metadata["deno"])
-            (stage / "runtime.json").write_text(json.dumps(metadata), encoding="ascii")
-            generation = root / f"runtime-{uuid.uuid4().hex}"
-            stage.rename(generation)
-            stage = generation  # Still disposable until the marker replacement succeeds.
-            marker = root / f".active-{uuid.uuid4().hex}"
-            with marker.open("x", encoding="ascii") as output:
-                output.write(generation.name + "\n")
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(marker, root / "active")
-            stage = None
+
+            def _activate_stage() -> None:
+                nonlocal stage, marker
+                assert stage is not None
+                (stage / "runtime.json").write_text(json.dumps(metadata), encoding="ascii")
+                gen = root / f"runtime-{uuid.uuid4().hex}"
+                stage.rename(gen)
+                stage = gen
+                mk = root / f".active-{uuid.uuid4().hex}"
+                with mk.open("x", encoding="ascii") as output:
+                    output.write(gen.name + "\n")
+                    output.flush()
+                    os.fsync(output.fileno())
+                marker = mk
+                os.replace(mk, root / "active")
+                marker = None
+                stage = None
+
+            await asyncio.to_thread(_activate_stage)
         except OSError as exc:
             raise RuntimeRepairError("activation_failed") from None
         finally:

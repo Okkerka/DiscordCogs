@@ -21,20 +21,21 @@ class TrackSelectView(discord.ui.View):
         self._timed_out = False
 
         for i, track in enumerate(self.tracks):
-            name = getattr(track, "full_name", None) or getattr(track, "name", f"Track {i+1}")
-            artist = getattr(getattr(track, "artist", None), "name", "")
+            raw_name = getattr(track, "full_name", None) or getattr(track, "name", None)
+            name = " ".join(str(raw_name or "").split()) or f"Track {i+1}"
+            raw_artist = getattr(getattr(track, "artist", None), "name", "")
+            artist = " ".join(str(raw_artist or "").split())
             raw_label = f"{artist} \u2014 {name}" if artist else name
             btn = discord.ui.Button(
-                label=clamp_text(str(raw_label), 80),
+                label=clamp_text(raw_label, 80),
                 style=discord.ButtonStyle.primary,
-                custom_id=f"track_{i}",
                 row=0,
             )
             btn.callback = self._make_track_callback(i)
             self.add_item(btn)
 
         cancel_btn = discord.ui.Button(
-            label="Cancel", style=discord.ButtonStyle.danger, custom_id="cancel", row=1
+            label="Cancel", style=discord.ButtonStyle.danger, row=1
         )
         cancel_btn.callback = self._cancel_callback
         self.add_item(cancel_btn)
@@ -52,6 +53,9 @@ class TrackSelectView(discord.ui.View):
 
     def _make_track_callback(self, index: int):
         async def callback(interaction: discord.Interaction) -> None:
+            if self._event.is_set():
+                await safe_defer(interaction)
+                return
             self.selected = self.tracks[index]
             self._disable_all()
             self._event.set()
@@ -61,6 +65,9 @@ class TrackSelectView(discord.ui.View):
         return callback
 
     async def _cancel_callback(self, interaction: discord.Interaction) -> None:
+        if self._event.is_set():
+            await safe_defer(interaction)
+            return
         self.selected = None
         self._disable_all()
         self._event.set()
@@ -71,9 +78,11 @@ class TrackSelectView(discord.ui.View):
         try:
             await asyncio.wait_for(self._event.wait(), timeout=self.timeout)
         except asyncio.TimeoutError:
-            self._timed_out = True
+            if self.selected is None:
+                self._timed_out = True
         return self.selected
 
     async def on_timeout(self) -> None:
-        self._timed_out = True
+        if self.selected is None:
+            self._timed_out = True
         self._event.set()

@@ -61,13 +61,20 @@ _YOUTUBE_MEDIA_DOMAINS: Final = (
 
 
 def _safe_display(value: object, limit: int) -> str:
-    text = unicodedata.normalize("NFKC", str(value or ""))
+    raw = str(value or "")
+    text = raw if raw.isascii() else unicodedata.normalize("NFKC", raw)
     # Strip invisible/format (Cf) and replace control (Cc) characters with spaces.
-    cleaned = "".join(
-        " " if unicodedata.category(char) == "Cc" else ("" if unicodedata.category(char) == "Cf" else char)
-        for char in text
-    )
-    cleaned = " ".join(cleaned.split()).strip()
+    chars: list[str] = []
+    for char in text:
+        if 32 <= ord(char) < 127:
+            chars.append(char)
+            continue
+        cat = unicodedata.category(char)
+        if cat == "Cc":
+            chars.append(" ")
+        elif cat != "Cf":
+            chars.append(char)
+    cleaned = " ".join("".join(chars).split()).strip()
     if not cleaned:
         raise ValueError
     return clamp_text(cleaned, limit)

@@ -31,40 +31,57 @@ async def test_optional_matching_deadline_includes_login(cog, monkeypatch):
     cog.tidal.search.assert_not_awaited()
 
 
-def test_google_requests_own_and_close_their_http_transport():
-    code = '''
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
-from unittest.mock import patch
-from googleapiclient.http import HttpRequest
-from TidalPlayerExp.providers.google_transport import IsolatedHttpRequest
-barrier = Barrier(2)
-created = []
-class Transport:
-    def __init__(self, **kwargs):
-        self.closed = False
-        created.append(self)
-    def close(self):
-        self.closed = True
-def execute(self, http=None, num_retries=0):
-    assert http is not self.http
-    barrier.wait(timeout=2)
-    if self.uri.endswith('fail'):
-        raise ValueError('provider failed')
-    return 'success'
-def run(uri):
-    request = IsolatedHttpRequest(object(), lambda *args: None, uri)
-    try:
-        return request.execute()
-    except ValueError:
-        return 'failed'
-with patch('TidalPlayerExp.providers.google_transport.httplib2.Http', Transport), patch.object(HttpRequest, 'execute', execute):
-    with ThreadPoolExecutor(2) as executor:
-        assert list(executor.map(run, ['https://example.com/ok', 'https://example.com/fail'])) == ['success', 'failed']
-assert len(created) == 2 and created[0] is not created[1]
-assert all(item.closed for item in created)
-'''
-    result = subprocess.run([sys.executable, "-c", code],
-                            cwd=Path(__file__).resolve().parents[2],
-                            capture_output=True, text=True, timeout=20)
-    assert result.returncode == 0, result.stdout + result.stderr
+@pytest.mark.asyncio
+async def test_youtube_data_client_owns_session_and_redacts_api_key(monkeypatch):
+    import aiohttp
+
+    from TidalPlayerExp.providers.youtube_api import YouTubeDataClient
+
+    secret = "AIzaSySuperSecretKey12345"
+
+    class _FakeResponse:
+        status = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self, content_type=None):
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self, *, fail: bool = False):
+            self.closed = False
+            self.fail = fail
+            self.calls = []
+
+        def get(self, url, params=None):
+            self.calls.append((url, dict(params or {})))
+            if self.fail:
+                raise RuntimeError(f"GET {url}?key={secret} failed")
+            return _FakeResponse({"items": [{"id": "abc"}]})
+
+        async def close(self):
+            self.closed = True
+
+    borrowed = _FakeSession()
+    client = YouTubeDataClient(secret, session=borrowed)
+    data = await client.fetch_video("abcdefghijk")
+    assert data == {"items": [{"id": "abc"}]}
+    assert borrowed.calls[0][1]["key"] == secret
+    await client.close()
+    assert not borrowed.closed
+
+    owned = _FakeSession(fail=True)
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda: owned)
+    client2 = YouTubeDataClient(secret)
+    with pytest.raises(RuntimeError) as exc_info:
+        await client2.fetch_playlist_items("PL123", page_token="tok")
+    assert secret not in str(exc_info.value)
+    await client2.close()
+    assert owned.closed

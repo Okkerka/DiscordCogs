@@ -707,9 +707,9 @@ async def test_create_uses_safe_exact_argv_and_copy_transcode_matrix(
         "-reconnect_delay_max",
         "5",
         "-probesize",
-        "1048576",
+        "262144",
         "-analyzeduration",
-        "5000000",
+        "1500000",
         "-protocol_whitelist",
         "https,tls,tcp,crypto",
         "-headers",
@@ -727,7 +727,17 @@ async def test_create_uses_safe_exact_argv_and_copy_transcode_matrix(
     assert argv[: len(common)] == common
     assert argv[len(common) : len(common) + 2] == expected_codec
     if expected_codec[1] == "copy":
-        assert argv[len(common) :] == ("-c:a", "copy", "-f", "opus", "pipe:1")
+        assert argv[len(common) :] == (
+            "-c:a",
+            "copy",
+            "-page_duration",
+            "60000",
+            "-flush_packets",
+            "1",
+            "-f",
+            "opus",
+            "pipe:1",
+        )
     else:
         assert argv[len(common) :] == (
             "-c:a",
@@ -738,8 +748,14 @@ async def test_create_uses_safe_exact_argv_and_copy_transcode_matrix(
             "2",
             "-b:a",
             "128k",
+            "-compression_level",
+            "6",
             "-frame_duration",
             "20",
+            "-page_duration",
+            "60000",
+            "-flush_packets",
+            "1",
             "-f",
             "opus",
             "pipe:1",

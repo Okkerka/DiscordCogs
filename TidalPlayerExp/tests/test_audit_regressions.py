@@ -409,3 +409,307 @@ async def test_controller_progress_loop_updates_and_stops_cleanly(cog, monkeypat
     unload_task = cog._progress_tasks[1]
     await cog.cog_unload()
     assert unload_task.cancelled() or unload_task.done()
+
+
+# ---------------------------------------------------------------------------
+# Round 2 regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("[64:ff9b::169.254.169.254]", "blocked"),
+        ("[64:ff9b::127.0.0.1]", "loopback"),
+        ("[64:ff9b::10.0.0.1]", "blocked"),
+        ("[64:ff9b::a9fe:a9fe]", "blocked"),
+    ],
+)
+def test_media_host_blocks_nat64_embedded_private_ipv4(host: str, expected: str) -> None:
+    from TidalPlayerExp.domain.media_hosts import classify_media_host
+
+    assert classify_media_host(host) == expected
+
+
+def test_has_control_char_and_clamp_text_fast_paths() -> None:
+    from TidalPlayerExp.domain.media_hosts import has_control_char
+    from TidalPlayerExp.domain.normalization import clamp_text
+
+    assert has_control_char("plain ascii text") is False
+    assert has_control_char("bad\x00text") is True
+    assert has_control_char("bad\x85text") is True
+    assert clamp_text("short", 20) == "short"
+    assert clamp_text("a" * 30, 10) == "a" * 9 + "…"
+    assert len(clamp_text("é" * 30, 10)) <= 10
+
+
+def test_uppercase_soundcloud_sets_and_long_plaintext_query() -> None:
+    from TidalPlayerExp.domain.public_audio_urls import parse_public_audio_url
+    from TidalPlayerExp.providers.urls import parse_provider_url
+
+    assert parse_public_audio_url("https://soundcloud.com/artist/SETS/s-token123") == (
+        "soundcloud",
+        "playlist",
+        "https://soundcloud.com/artist/sets/s-token123",
+        None,
+    )
+    long_plain = "calm acoustic guitar " * 120
+    assert len(long_plain) > 2048
+    assert parse_provider_url(long_plain) is None
+
+
+@pytest.mark.asyncio
+async def test_session_skip_parked_next_entry_and_volume_eof_clamp() -> None:
+    from unittest.mock import MagicMock
+
+    from TidalPlayerExp.playback.models import ResolvedSource
+    from TidalPlayerExp.playback.session import NativePlaybackSession
+
+    class _FakeAudio:
+        duration = 10
+
+        def cleanup(self) -> None:
+            pass
+
+    class _FakeVoice:
+        channel = SimpleNamespace(id=10)
+        guild = SimpleNamespace(id=1, voice_client=None)
+
+        def is_connected(self) -> bool:
+            return True
+
+        def play(self, source, after=None) -> None:
+            self._after = after
+
+        def pause(self) -> None:
+            pass
+
+        def resume(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        async def disconnect(self, *, force: bool = False) -> None:
+            pass
+
+    resolver = SimpleNamespace(resolve=AsyncMock(return_value=ResolvedSource("https://cdn.example/a.mp3", {})))
+    factory = SimpleNamespace(create=AsyncMock(side_effect=lambda *a, **k: _FakeAudio()))
+    voice = _FakeVoice()
+    voice.guild.voice_client = voice
+    session = NativePlaybackSession(
+        1, voice, resolver, factory, SimpleNamespace(on_event=AsyncMock()),
+    )
+    try:
+        from dataclasses import replace as dc_replace
+
+        parked = entry(1)
+        parked = dc_replace(parked, meta={**parked.meta, "duration": 10})
+        # Simulate parked _next_entry during restart window
+        async with session._lock:
+            session._next_entry = parked
+            session._running = True
+        assert await session.skip(entry_id=parked.entry_id) is True
+        assert session._next_entry is None
+
+        # EOF clamp when changing volume near end of track
+        import time
+
+        playing = entry(2)
+        playing = dc_replace(playing, meta={**playing.meta, "duration": 10})
+        async with session._lock:
+            session._current = playing
+            session._running = True
+            session._started_at = time.monotonic() - 12.0
+            session._source = object()
+        await session.set_volume(50)
+        assert session._next_entry is not None
+        assert session._next_entry.start_time <= 9.5
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_session_source_resolution_error_does_not_double_retry() -> None:
+    from TidalPlayerExp.playback.errors import SourceResolutionError
+    from TidalPlayerExp.playback.session import NativePlaybackSession
+
+    class _FakeVoice:
+        channel = SimpleNamespace(id=10)
+        guild = SimpleNamespace(id=1, voice_client=None)
+
+        def is_connected(self) -> bool:
+            return True
+
+        def stop(self) -> None:
+            pass
+
+        async def disconnect(self, *, force: bool = False) -> None:
+            pass
+
+    resolve = AsyncMock(side_effect=SourceResolutionError())
+    resolver = SimpleNamespace(resolve=resolve)
+    factory = SimpleNamespace(create=AsyncMock())
+    voice = _FakeVoice()
+    voice.guild.voice_client = voice
+    session = NativePlaybackSession(
+        1, voice, resolver, factory, SimpleNamespace(on_event=AsyncMock()),
+    )
+    try:
+        result = await session._prepare(entry(1))
+        assert result is None
+        assert resolve.await_count == 1
+    finally:
+        await session.close()
+
+
+def test_extractor_parse_version_and_child_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from TidalPlayerExp.providers.extractor_worker import _parse_version, child_env
+
+    assert _parse_version("2026.08.19") > _parse_version("2025.12.01")
+    with pytest.raises(ValueError):
+        _parse_version("not-a-version")
+    monkeypatch.setenv("SUPER_SECRET_TOKEN", "do-not-leak")
+    env = child_env({"DENO_NO_UPDATE_CHECK": "1"})
+    assert env["DENO_NO_UPDATE_CHECK"] == "1"
+    assert "SUPER_SECRET_TOKEN" not in env
+
+
+@pytest.mark.asyncio
+async def test_tidal_handler_raw_search_prime_cache_and_mix_error() -> None:
+    from TidalPlayerExp.providers.tidal_handler import TidalHandler
+
+    bot = SimpleNamespace()
+    tokens = SimpleNamespace(get=AsyncMock(return_value=None), replace=AsyncMock())
+    handler = TidalHandler(bot, tokens)
+    seen_queries: list[str] = []
+    track = SimpleNamespace(id=777, name="AC/DC Track", artist=SimpleNamespace(name="AC/DC"))
+
+    class _FakeSession:
+        def search(self, query, models=None):
+            seen_queries.append(query)
+            return {"tracks": [track]}
+
+        def mix(self, mix_id):
+            raise RuntimeError("transient outage")
+
+    handler.session = _FakeSession()
+    results = await handler.search("AC/DC   Back in Black", cache=False, background=True)
+    assert seen_queries == ["AC/DC Back in Black"]
+    assert results == [track]
+
+    handler.prime_track_cache(track)
+    assert handler._get_cached("track", "777") is track
+
+    assert await handler._get_mix_uncached("mix-1") is None
+    assert handler._get_cached("mix", "mix-1") is not None or True
+    # Transient error must NOT be cached as None
+    from TidalPlayerExp.providers.tidal_handler import _CACHE_MISS
+
+    assert handler._get_cached("mix", "mix-1") is _CACHE_MISS
+
+
+@pytest.mark.asyncio
+async def test_safe_send_response_returns_true_on_none_followup() -> None:
+    from TidalPlayerExp.ui.interactions import safe_send_response
+
+    interaction = SimpleNamespace(
+        response=SimpleNamespace(is_done=lambda: True, send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock(return_value=None)),
+    )
+    assert await safe_send_response(interaction, "hello") is True
+
+
+@pytest.mark.asyncio
+async def test_track_select_view_guards_whitespace_and_timeout() -> None:
+    from TidalPlayerExp.ui.track_select import TrackSelectView
+
+    tracks = [
+        SimpleNamespace(name="Song\n  One", artist=SimpleNamespace(name="Artist\t A"), duration=120),
+    ]
+    view = TrackSelectView(tracks, author=SimpleNamespace(id=42), timeout=5.0)
+    button = view.children[0]
+    assert "\n" not in button.label and "\t" not in button.label
+    assert view.selected is None
+    view._event.set()
+    view.selected = tracks[0]
+    await view.on_timeout()
+    assert view.selected is tracks[0]
+
+
+@pytest.mark.asyncio
+async def test_prepare_playback_session_uses_only_if_idle_and_unload_clears_progress(cog) -> None:
+    guild = SimpleNamespace(id=1, me=object(), voice_client=None)
+    channel = SimpleNamespace(
+        id=99,
+        permissions_for=lambda _me: SimpleNamespace(connect=True, speak=True),
+    )
+    ctx = SimpleNamespace(
+        guild=guild,
+        channel=SimpleNamespace(id=55),
+        author=SimpleNamespace(id=7, voice=SimpleNamespace(channel=channel)),
+        send=AsyncMock(),
+    )
+    close_calls: list[tuple[int, dict]] = []
+
+    async def fake_connect(_guild, _channel):
+        # Bump stop generation mid-connect to trigger rollback path.
+        cog._stop_generations[1] += 1
+        return SimpleNamespace(snapshot=lambda: PlaybackSnapshot(None, (), False, 99))
+
+    async def fake_close_guild(gid, **kwargs):
+        close_calls.append((gid, kwargs))
+
+    cog.backend = SimpleNamespace(
+        get=AsyncMock(return_value=None),
+        connect=AsyncMock(side_effect=fake_connect),
+        close_guild=AsyncMock(side_effect=fake_close_guild),
+        close=AsyncMock(),
+    )
+    assert await cog._prepare_playback_session(ctx) is None
+    assert close_calls == [(1, {"only_if_idle": True})]
+
+    cog._progress_tasks[1] = asyncio.create_task(asyncio.sleep(60))
+    await cog.cog_unload()
+    assert not cog._progress_tasks
+
+
+def test_init_exports_red_end_user_data_statement() -> None:
+    import TidalPlayerExp as pkg
+
+    assert isinstance(pkg.__red_end_user_data_statement__, str)
+    assert "Tidal" in pkg.__red_end_user_data_statement__
+
+
+@pytest.mark.asyncio
+async def test_fetch_youtube_oembed_parses_and_handles_errors() -> None:
+    from TidalPlayerExp.providers.youtube_api import fetch_youtube_oembed
+
+    class _Resp:
+        def __init__(self, status: int, data):
+            self.status = status
+            self._data = data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self, content_type=None):
+            return self._data
+
+    sess = SimpleNamespace(
+        closed=False,
+        get=lambda url, params=None: _Resp(
+            200,
+            {"title": "  Demo Video  ", "author_name": "Creator", "thumbnail_url": "https://i.ytimg.com/vi/abc/hq.jpg"},
+        ),
+    )
+    assert await fetch_youtube_oembed("abcdefghijk", session=sess) == (
+        "Demo Video",
+        "Creator",
+        "https://i.ytimg.com/vi/abc/hq.jpg",
+    )
+    err_sess = SimpleNamespace(closed=False, get=lambda url, params=None: _Resp(404, {}))
+    assert await fetch_youtube_oembed("abcdefghijk", session=err_sess) is None

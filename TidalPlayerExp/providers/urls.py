@@ -70,8 +70,6 @@ def _youtube_video(identifier: str | None) -> ProviderURL:
 def parse_provider_url(value: str) -> ProviderURL | None:
     """Parse only exact supported HTTPS URLs; a provider lookalike raises."""
     value = _normalize_url(value)
-    if len(value) > _MAX_URL_LENGTH:
-        raise MalformedProviderURL("Malformed provider URL")
     try:
         parts = urlsplit(value)
     except ValueError:
@@ -86,6 +84,8 @@ def parse_provider_url(value: str) -> ProviderURL | None:
         # Ordinary search queries with colons (e.g. "Re:Zero opening") parse as
         # scheme="re", netloc="" — treat them as search text rather than URLs.
         return None
+    if len(value) > _MAX_URL_LENGTH:
+        raise MalformedProviderURL("Malformed provider URL")
     if any(character.isspace() for character in value) or has_control_char(value) or "\\" in value:
         raise MalformedProviderURL("Malformed provider URL")
     if (

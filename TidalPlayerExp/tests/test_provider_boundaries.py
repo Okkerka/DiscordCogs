@@ -209,18 +209,12 @@ async def test_failed_spotify_rebuild_is_throttled(cog) -> None:
 
 @pytest.mark.asyncio
 async def test_missing_youtube_client_is_rebuilt_lazily(cog, monkeypatch) -> None:
-    import sys
-    import types
-
     from TidalPlayerExp import tidalplayer as module
 
-    transport = types.ModuleType("TidalPlayerExp.providers.google_transport")
-    transport.IsolatedHttpRequest = object
-    monkeypatch.setitem(sys.modules, "TidalPlayerExp.providers.google_transport", transport)
     monkeypatch.setattr(module, "YOUTUBE_API_AVAILABLE", True)
     cog.bot.get_shared_api_tokens = AsyncMock(return_value={"api_key": "key"})
     client = object()
-    monkeypatch.setattr(module, "build", MagicMock(return_value=client))
+    monkeypatch.setattr(module, "YouTubeDataClient", MagicMock(return_value=client))
     cog.yt = None
     cog._youtube_retry_after = 0.0
 
@@ -231,17 +225,11 @@ async def test_missing_youtube_client_is_rebuilt_lazily(cog, monkeypatch) -> Non
 
 @pytest.mark.asyncio
 async def test_failed_youtube_rebuild_is_throttled(cog, monkeypatch) -> None:
-    import sys
-    import types
-
     from TidalPlayerExp import tidalplayer as module
 
-    transport = types.ModuleType("TidalPlayerExp.providers.google_transport")
-    transport.IsolatedHttpRequest = object
-    monkeypatch.setitem(sys.modules, "TidalPlayerExp.providers.google_transport", transport)
     monkeypatch.setattr(module, "YOUTUBE_API_AVAILABLE", True)
     cog.bot.get_shared_api_tokens = AsyncMock(return_value={"api_key": "key"})
-    monkeypatch.setattr(module, "build", MagicMock(side_effect=RuntimeError("down")))
+    monkeypatch.setattr(module, "YouTubeDataClient", MagicMock(side_effect=RuntimeError("down")))
     cog.yt = None
     cog._youtube_retry_after = 0.0
 

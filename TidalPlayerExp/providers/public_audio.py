@@ -26,7 +26,7 @@ _KINDS = (SourceKind.SOUNDCLOUD, SourceKind.BANDCAMP)
 _METADATA_TEMPLATE = (
     '{"webpage_url":%(webpage_url,url)j,"title":%(title)j,"artist":%(artist)j,'
     '"uploader":%(uploader)j,"duration":%(duration)j,"thumbnail":%(thumbnail)j,'
-    '"album":%(album)j,"availability":%(availability)j}'
+    '"album":%(album)j,"availability":%(availability)j,"has_drm":%(has_drm)j}'
 )
 _SOURCE_TEMPLATE = (
     '{"webpage_url":%(webpage_url)j,"url":%(url)j,"http_headers":%(http_headers)j,'
@@ -146,7 +146,7 @@ class PublicAudioResolver:
 
         def display(value: str, limit: int) -> str:
             # Normalize before redacting so fullwidth/compatibility forms cannot bypass.
-            cleaned = unicodedata.normalize("NFKC", value)
+            cleaned = value if value.isascii() else unicodedata.normalize("NFKC", value)
             if secret_token:
                 cleaned = cleaned.replace(secret_token, "[redacted]")
             rendered = _safe_display(cleaned, limit)

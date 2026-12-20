@@ -37,6 +37,8 @@ def clamp_text(value: str, limit: int) -> str:
     """
     if limit <= 0:
         return ""
+    if len(value) * 2 <= limit or (len(value) <= limit and value.isascii()):
+        return value
     encoded = value.encode("utf-16-le", errors="replace")
     if len(encoded) <= limit * 2:
         return value

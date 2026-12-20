@@ -86,6 +86,26 @@ async def await_detached(awaitable: Any, timeout: float | None = None) -> Any:
     return future.result()
 
 
+def _harden_session_timeouts(session: Any, timeout: float = 15.0) -> None:
+    """Attach a default request timeout to tidalapi's requests.Session."""
+    req_session = getattr(session, "request_session", None)
+    if req_session is None or getattr(req_session, "_tidalplayer_timeout_wrapped", False):
+        return
+    orig_request = getattr(req_session, "request", None)
+    if not callable(orig_request):
+        return
+
+    def _wrapped_request(*args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", timeout)
+        return orig_request(*args, **kwargs)
+
+    try:
+        req_session.request = _wrapped_request
+        req_session._tidalplayer_timeout_wrapped = True
+    except (AttributeError, TypeError):
+        pass
+
+
 def is_tidal_track(obj: Any) -> bool:
     if _tp_attr("TIDAL_MODELS_AVAILABLE", TIDAL_MODELS_AVAILABLE) and (
         track_cls := _tp_attr("TidalTrack", TidalTrack)
@@ -101,7 +121,7 @@ def is_tidal_track(obj: Any) -> bool:
 class TidalHandler:
     __slots__ = (
         "bot", "tokens", "session", "_refresh_task", "api_semaphore",
-        "_login_cache", "_login_cache_time", "_last_forced_refresh",
+        "bg_semaphore", "_login_cache", "_login_cache_time", "_last_forced_refresh",
         "_cache", "_inflight", "_refresh_lock", "_executor",
         "_executor_slots",
     )
@@ -112,8 +132,11 @@ class TidalHandler:
         tidal_mod = _tp_attr("tidalapi", tidalapi)
         avail = _tp_attr("TIDALAPI_AVAILABLE", TIDALAPI_AVAILABLE)
         self.session: Optional[Any] = tidal_mod.Session() if avail and tidal_mod is not None else None
+        if self.session is not None:
+            _harden_session_timeouts(self.session)
         self._refresh_task: Optional[asyncio.Task[Any]] = None
         self.api_semaphore = asyncio.Semaphore(API_SEMAPHORE_LIMIT)
+        self.bg_semaphore = asyncio.Semaphore(2)
         self._login_cache: Optional[bool] = None
         self._last_forced_refresh = 0.0
         self._login_cache_time: float = 0.0
@@ -146,12 +169,30 @@ class TidalHandler:
         bucket = self._cache[category]
         cache_caps = _tp_attr("_CACHE_CAPS", _CACHE_CAPS)
         cap = cache_caps.get(category, 200)
+        now = asyncio.get_running_loop().time()
+        # Sweep up to a bounded slice of expired head entries so stale graphs
+        # (including 30s negative caches) are reclaimed without scanning everything.
+        for _ in range(min(8, len(bucket))):
+            oldest_key, (_, oldest_exp) = next(iter(bucket.items()))
+            if now <= oldest_exp:
+                break
+            del bucket[oldest_key]
         if key in bucket:
             bucket.move_to_end(key)
         elif len(bucket) >= cap:
             bucket.popitem(last=False)
-        now = asyncio.get_running_loop().time()
         bucket[key] = (value, now + ttl)
+
+    def prime_track_cache(self, track: Any, ttl: float = 3600.0) -> None:
+        """Seed track cache from search/playlist results to avoid a second GET."""
+        if not self.session or track is None:
+            return
+        track_id = getattr(track, "id", None)
+        if track_id is None:
+            return
+        key = str(track_id)
+        if key:
+            self._set_cached("track", key, track, ttl)
 
     async def _coalesce(
         self,
@@ -184,7 +225,8 @@ class TidalHandler:
         default: Any = None,
     ) -> Any:
         """Check session and cache BEFORE spawning a coalesced task."""
-        if not self.session:
+        session = self.session
+        if not session:
             return default
         cached = self._get_cached(category, key)
         if cached is not _CACHE_MISS:
@@ -418,6 +460,8 @@ class TidalHandler:
             tidal_mod = _tp_attr("tidalapi", tidalapi)
             avail = _tp_attr("TIDALAPI_AVAILABLE", TIDALAPI_AVAILABLE)
             self.session = tidal_mod.Session() if avail and tidal_mod is not None else None
+            if self.session is not None:
+                _harden_session_timeouts(self.session)
             self._login_cache = False
             self._login_cache_time = asyncio.get_running_loop().time()
             self._last_forced_refresh = 0.0
@@ -508,18 +552,46 @@ class TidalHandler:
             except Exception as error:
                 log_provider_failure("Tidal", "automatic token refresh", error)
 
-    async def search(self, query: str, filter_remixes: bool = False) -> List[Any]:
-        normalized_query = normalize_identity_text(query) or " ".join(query.casefold().split())
+    async def search(
+        self,
+        query: str,
+        filter_remixes: bool = False,
+        *,
+        cache: bool = True,
+        background: bool = False,
+    ) -> List[Any]:
+        api_query = " ".join(str(query or "").split()).strip()
+        if not api_query:
+            return []
+        normalized_query = normalize_identity_text(api_query) or api_query.casefold()
         cache_key = f"{normalized_query}:{filter_remixes}"
+        if not cache:
+            if not self.session:
+                return []
+            return await self._search_uncached(
+                api_query, filter_remixes, cache_key, cache=False, background=background,
+            )
         return await self._cached_lookup(
             "search",
             cache_key,
-            lambda: self._search_uncached(normalized_query, filter_remixes, cache_key),
+            lambda: (
+                self._search_uncached(api_query, filter_remixes, cache_key)
+                if not background
+                else self._search_uncached(
+                    api_query, filter_remixes, cache_key, cache=True, background=True,
+                )
+            ),
             default=[],
         )
 
     async def _search_uncached(
-        self, query: str, filter_remixes: bool, cache_key: str,
+        self,
+        query: str,
+        filter_remixes: bool,
+        cache_key: str,
+        *,
+        cache: bool = True,
+        background: bool = False,
     ) -> List[Any]:
         try:
             def run_search():
@@ -529,12 +601,14 @@ class TidalHandler:
                     return self.session.search(query, models=[track_cls])
                 return self.session.search(query)
 
+            sem = self.bg_semaphore if background else self.api_semaphore
             result = await self._run_with_backoff(
-                run_search, timeout=10.0, semaphore=self.api_semaphore,
+                run_search, timeout=10.0, semaphore=sem,
             )
             tracks = self._extract_tracks(result)
             filtered = self._filter_tracks(tracks) if filter_remixes else tracks
-            self._set_cached("search", cache_key, filtered, 600.0 if filtered else 30.0)
+            if cache:
+                self._set_cached("search", cache_key, filtered[:20], 600.0 if filtered else 30.0)
             return filtered
         except asyncio.TimeoutError:
             log.warning("Tidal catalog search timed out")
@@ -659,6 +733,7 @@ class TidalHandler:
                 mix_error = error
         if not res and mix_error is not None:
             log_provider_failure("Tidal", "mix lookup", mix_error)
+            return None
         self._set_cached("mix", mix_id, res, 300.0 if res else 30.0)
         return res
 
@@ -724,6 +799,10 @@ class TidalHandler:
             await self._run_with_backoff(
                 lambda: playlist.add([track_id]), timeout=10.0, semaphore=self.api_semaphore,
             )
+            if (pl_id := getattr(playlist, "id", None)) is not None:
+                bucket = self._cache.get("playlist")
+                if bucket is not None:
+                    bucket.pop(str(pl_id), None)
             return True
         except Exception as error:
             log_provider_failure("Tidal", "playlist track addition", error)
@@ -736,6 +815,10 @@ class TidalHandler:
             await self._run_with_backoff(
                 lambda: playlist.remove_by_id(track_id), timeout=10.0, semaphore=self.api_semaphore,
             )
+            if (pl_id := getattr(playlist, "id", None)) is not None:
+                bucket = self._cache.get("playlist")
+                if bucket is not None:
+                    bucket.pop(str(pl_id), None)
             return True
         except Exception as error:
             log_provider_failure("Tidal", "playlist track removal", error)
@@ -811,8 +894,6 @@ class TidalHandler:
             if not page.items:
                 break
             all_items.extend(page.items)
-            if len(page.items) < page_limit:
-                break
             offset += page_limit
         return all_items[:max_items]
 

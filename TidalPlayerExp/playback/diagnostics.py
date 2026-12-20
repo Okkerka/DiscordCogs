@@ -110,12 +110,17 @@ async def collect_diagnostics(
     ``tidal_authenticated`` is the handler's cached status, not a fresh remote
     check. FFmpeg's owned, bounded capability probe is the only executable run.
     """
-    lines, youtube_version, deno_ready = await asyncio.to_thread(
-        _local_probe, deno_locator, managed_deno_version
+    async def _safe_check() -> Any:
+        try:
+            return await source_factory.check()
+        except Exception:  # noqa: BLE001 - one unavailable tool must not hide other results
+            return None
+
+    (lines, youtube_version, deno_ready), capability = await asyncio.gather(
+        asyncio.to_thread(_local_probe, deno_locator, managed_deno_version),
+        _safe_check(),
     )
-    try:
-        capability = await source_factory.check()
-    except Exception:  # noqa: BLE001 - one unavailable tool must not hide other results
+    if capability is None:
         lines.append("FFmpeg: unavailable; install/update cog requirements or check the configured binary")
     else:
         lines.append(

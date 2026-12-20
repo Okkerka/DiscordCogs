@@ -5,7 +5,7 @@ import asyncio
 from typing import Literal
 
 import discord
-from redbot.core import commands
+from redbot.core import app_commands, commands
 
 from .domain.normalization import format_duration
 from .playback.errors import PlaybackUnavailable
@@ -188,6 +188,7 @@ class PlaybackCommands:
 
     async def _stop_playback(self, guild_id: int) -> None:
         """One Stop implementation for command, slash command, and player button."""
+        admission_gen = self._admission_generations.get(guild_id, 0)
         self._cancel_imports(guild_id)
         self._cancel_guild_background_tasks(guild_id)
         session = await self.backend.get(guild_id)
@@ -196,6 +197,12 @@ class PlaybackCommands:
             # attachment registration) while clearing; discarding here would
             # either duplicate that or target entries it no longer owns.
             await session.stop(clear_queue=True)
+        # If another user admitted/started a fresh track while stop() was
+        # awaiting cleanup, keep that new track's panel and metadata intact.
+        if self._admission_generations.get(guild_id, 0) != admission_gen:
+            return
+        if session is not None and session.snapshot().current is not None:
+            return
         self._current_entries.pop(guild_id, None)
         self._current_meta.pop(guild_id, None)
         self._controller_meta.pop(guild_id, None)
@@ -239,7 +246,8 @@ class PlaybackCommands:
 
     @commands.hybrid_group(name="remove", fallback="track", invoke_without_command=True)
     @commands.guild_only()
-    async def remove_command(self, ctx: commands.Context, index: int) -> None:
+    @app_commands.describe(index="Queue position to remove (1 is the next waiting song)")
+    async def remove_command(self, ctx: commands.Context, index: commands.Range[int, 1]) -> None:
         """Remove a waiting track by position. 1 is the next song, not the current one."""
         session = await self._control_session(ctx)
         if session is None:
@@ -249,7 +257,7 @@ class PlaybackCommands:
             await self._reply(ctx, "Invalid queue position. Use queue; 1 is the next song.")
             return
         # `session.remove` already released the entry's lease and attachment.
-        await self._reply(ctx, f"Removed #{index}: {escape_display(removed.meta['title'])}.")
+        await self._reply(ctx, f"Removed #{index}: {escape_display(removed.meta.get('title') or 'Unknown track')}.")
         if index == 1:
             await self._refresh_controller(ctx.guild.id, force=True)
 
@@ -283,7 +291,8 @@ class PlaybackCommands:
 
     @commands.hybrid_command(name="volume")
     @commands.guild_only()
-    async def volume_command(self, ctx: commands.Context, percent: int | None = None) -> None:
+    @app_commands.describe(percent="Volume percentage from 0 (muted) to 150")
+    async def volume_command(self, ctx: commands.Context, percent: commands.Range[int, 0, 150] | None = None) -> None:
         """Show or set server volume, from 0 (muted) to 150 percent."""
         if percent is None:
             await self._defer(ctx)
@@ -300,16 +309,20 @@ class PlaybackCommands:
         if not 0 <= percent <= 150:
             await self._reply(ctx, "Volume must be between 0 and 150.")
             return
+        if self._closing or await self.backend.get(ctx.guild.id) is not session:
+            await self._reply(ctx, "The voice session changed. Try volume again.")
+            return
+        try:
+            await session.set_volume(percent)
+        except PlaybackUnavailable:
+            await self._reply(ctx, "The voice session changed. Try volume again.")
+            return
         async with self._guild_lock(ctx.guild.id):
-            if self._closing or await self.backend.get(ctx.guild.id) is not session:
-                await self._reply(ctx, "The voice session changed. Try volume again.")
-                return
-            try:
-                await session.set_volume(percent)
-            except PlaybackUnavailable:
-                await self._reply(ctx, "The voice session changed. Try volume again.")
-                return
-            await self.config.guild(ctx.guild).volume.set(percent)
+            if not self._closing and await self.backend.get(ctx.guild.id) is session:
+                await self.config.guild(ctx.guild).volume.set(percent)
+                cache = getattr(self, "_guild_settings_cache", None)
+                if cache is not None and ctx.guild.id in cache:
+                    cache[ctx.guild.id]["volume"] = percent
         await self._reply(ctx, f"Volume: {percent}%." + (" Amplification is peak-limited." if percent > 100 else ""))
 
     @commands.hybrid_command(name="pause")
@@ -331,10 +344,7 @@ class PlaybackCommands:
             await self._reply(ctx, ("Paused." if paused else "Resumed.") if changed else "Nothing is playing.")
             if changed:
                 await self._refresh_controller(ctx.guild.id, force=True)
-                if paused:
-                    self._cancel_controller_progress(ctx.guild.id)
-                else:
-                    self._schedule_controller_progress(ctx.guild.id)
+                await self._sync_controller_progress(ctx.guild.id)
 
     @commands.hybrid_command(name="skip")
     @commands.guild_only()
@@ -356,7 +366,8 @@ class PlaybackCommands:
 
     @commands.hybrid_command(name="move")
     @commands.guild_only()
-    async def move_command(self, ctx: commands.Context, index: int, destination: int) -> None:
+    @app_commands.describe(index="Current queue position (1 is next)", destination="New queue position (1 is next)")
+    async def move_command(self, ctx: commands.Context, index: commands.Range[int, 1], destination: commands.Range[int, 1]) -> None:
         """Move a queued song between one-based positions; e.g. move 5 1."""
         session = await self._control_session(ctx)
         if session is not None:
@@ -383,6 +394,7 @@ class PlaybackCommands:
 
     @commands.hybrid_command(name="repeat")
     @commands.guild_only()
+    @app_commands.describe(mode="Repeat mode: off, track, or queue")
     async def repeat_command(self, ctx: commands.Context, mode: Literal["off", "track", "queue"]) -> None:
         """Repeat the current track, the queue, or turn repeat off."""
         session = await self._control_session(ctx)
@@ -392,6 +404,7 @@ class PlaybackCommands:
 
     @commands.hybrid_command(name="seek")
     @commands.guild_only()
+    @app_commands.describe(position="Target time in seconds, MM:SS, or HH:MM:SS")
     async def seek_command(self, ctx: commands.Context, position: str) -> None:
         """Seek to seconds, MM:SS, or HH:MM:SS in a finite track."""
         session = await self._control_session(ctx)
@@ -424,6 +437,8 @@ class PlaybackCommands:
     @commands.hybrid_command(name="autoplay")
     @commands.guild_only()
     @commands.admin_or_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(mode="Turn automatic TIDAL recommendations on or off")
     async def autoplay_command(self, ctx: commands.Context, mode: Literal["on", "off"] | None = None) -> None:
         """Show or set automatic recommendations (Manage Server permission required)."""
         # Toggling autoplay is a server setting, not a transport control: it must
@@ -432,16 +447,16 @@ class PlaybackCommands:
         if ctx.guild is None or self._closing:
             await self._reply(ctx, "Playback is unavailable here.")
             return
-        session = await self.backend.get(ctx.guild.id)
         enabled = await self._set_autoplay(ctx.guild, mode == "on" if mode is not None else None)
         await self._reply(ctx, f"Autoplay: {'on' if enabled else 'off'}.")
-        if session is not None and mode is not None:
+        if mode is not None and ctx.guild.id in self._controller_messages:
             await self._refresh_controller(ctx.guild.id, force=True)
 
     @commands.hybrid_command(name="playnext")
     @commands.guild_only()
     @playback_request()
     @commands.dynamic_cooldown(playback_cooldown, commands.BucketType.user)
+    @app_commands.describe(query="Song link or search query to queue next")
     async def playnext_command(self, ctx: commands.Context, *, query: str) -> None:
         """Queue one song/search result next without interrupting playback."""
         request = current_request(self, ctx)

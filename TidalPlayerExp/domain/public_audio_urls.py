@@ -32,7 +32,7 @@ def parse_public_audio_url(value: str) -> tuple[str, str, str, str | None]:
     try:
         parts = urlsplit(value)
         segments = parts.path.removesuffix("/").split("/")
-        if parts.hostname in _SOUNDCLOUD_HOSTS and len(segments) == 4 and segments[2] != "sets":
+        if parts.hostname in _SOUNDCLOUD_HOSTS and len(segments) == 4 and segments[2].casefold() != "sets":
             token = segments[-1]
             if not valid_soundcloud_secret(token):
                 raise ValueError("Invalid SoundCloud share link")

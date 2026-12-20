@@ -340,6 +340,10 @@ def _make_redbot_stub(fake_config: FakeConfig) -> types.ModuleType:
                 self.rate = rate
                 self.per = per
 
+        class Range:
+            def __class_getitem__(cls, item: Any) -> Any:
+                return item[0] if isinstance(item, tuple) else item
+
         CommandOnCooldown = type("CommandOnCooldown", (Exception,), {"retry_after": 5.0})
         MissingPermissions = type("MissingPermissions", (Exception,), {})
         BotMissingPermissions = type("BotMissingPermissions", (Exception,), {})
@@ -357,6 +361,8 @@ def _make_redbot_stub(fake_config: FakeConfig) -> types.ModuleType:
     redbot.core.app_commands.MissingPermissions = type("AppMissingPermissions", (Exception,), {})
     redbot.core.app_commands.BotMissingPermissions = type("AppBotMissingPermissions", (Exception,), {})
     redbot.core.app_commands.CheckFailure = type("AppCheckFailure", (Exception,), {})
+    redbot.core.app_commands.describe = staticmethod(lambda **kwargs: (lambda f: f))
+    redbot.core.app_commands.default_permissions = staticmethod(lambda **kwargs: (lambda f: f))
 
     class _FakeRed:
         async def get_shared_api_tokens(self, service: str) -> dict:

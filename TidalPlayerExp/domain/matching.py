@@ -190,6 +190,10 @@ def select_confident_youtube_tidal_track(
         artist = _normalize(_artist(track))
         if not artist:
             continue
+        if not _artist_is_explicit_from_tokens(
+            _primary_artist_tokens_from_normalized(artist), video_tokens, channel_tokens
+        ):
+            continue
         title_identity = _identity_from_normalized(title)
         if not title_identity:
             continue
@@ -199,10 +203,6 @@ def select_confident_youtube_tidal_track(
         if not (
             _title_forms_from_candidates(title_identity, artist_candidates)
             & _title_forms_from_candidates(video_identity, artist_candidates)
-        ):
-            continue
-        if not _artist_is_explicit_from_tokens(
-            _primary_artist_tokens_from_normalized(artist), video_tokens, channel_tokens
         ):
             continue
         # token_sort (not token_set) so a title-subset candidate cannot saturate
@@ -244,19 +244,23 @@ def select_best_tidal_track(query: str | NormalizedCandidate, tracks: Iterable[A
             continue
         artist = _normalize(_artist(track))
         if structured:
+            duration = getattr(track, "duration", None)
+            if (structured.duration and isinstance(duration, (int, float)) and duration > 0
+                    and abs(duration - structured.duration) > max(10, structured.duration * .05)):
+                continue
             track_artist_tokens: set[str] = set()
-            for name in _all_artists(track):
-                track_artist_tokens |= _artist_tokens(name)
+            all_artists = _all_artists(track)
+            if all_artists == (_artist(track),):
+                track_artist_tokens |= _artist_tokens_from_normalized(artist)
+            else:
+                for name in all_artists:
+                    track_artist_tokens |= _artist_tokens(name)
             if not track_artist_tokens or structured_artist_tokens != track_artist_tokens:
                 continue
             if not _variants_match(structured_variants, _variants_from_normalized(title)):
                 continue
             identity = _identity_from_normalized(title)
             if structured_identity != identity:
-                continue
-            duration = getattr(track, "duration", None)
-            if (structured.duration and isinstance(duration, (int, float)) and duration > 0
-                    and abs(duration - structured.duration) > max(10, structured.duration * .05)):
                 continue
             # The gates above already pinned the recording; score the canonical
             # title so a Tidal version suffix ("(Remastered 2011)") cannot dilute

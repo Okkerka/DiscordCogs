@@ -17,8 +17,8 @@ from typing import Any, Protocol, cast
 import discord
 
 from ..domain.models import TrackMeta
-from ._tasks import retain_task
-from .errors import PlaybackUnavailable
+from ._tasks import retain_task, shield_and_retain
+from .errors import PlaybackUnavailable, SourceResolutionError
 from .ffmpeg import AudioSourceFactory
 from .interfaces import PlaybackEventSink, SourceLeases, SourceResolver
 from .models import PlaybackEntry, PlaybackSnapshot, SourceKind
@@ -70,6 +70,10 @@ class _OwnedAudio(discord.AudioSource):
 
     def read(self) -> bytes:
         return self._audio.read()
+
+    @property
+    def is_cleaned(self) -> bool:
+        return self._cleaned
 
     def is_opus(self) -> bool:
         return self._audio.is_opus()
@@ -138,6 +142,8 @@ class NativePlaybackSession:
         self._cleanup_barrier: asyncio.Future[list[object]] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._retained_tasks: set[asyncio.Task[None]] = set()
+        self._prefetched: tuple[str, Any] | None = None
+        self._prefetch_task: asyncio.Task[None] | None = None
 
     @property
     def guild_id(self) -> int:
@@ -150,6 +156,26 @@ class NativePlaybackSession:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def channel_id(self) -> int | None:
+        channel = getattr(self._voice_client, "channel", None) if self._owned() else None
+        return getattr(channel, "id", None)
+
+    @property
+    def current_entry(self) -> PlaybackEntry | None:
+        return self._current
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def queue_len(self) -> int:
+        return len(self._queue)
+
+    def peek_next(self) -> PlaybackEntry | None:
+        return self._queue[0] if self._queue else None
 
     def snapshot(self) -> PlaybackSnapshot:
         """Return detached immutable state; all mutations occur on the event loop."""
@@ -319,8 +345,12 @@ class NativePlaybackSession:
                 # Rebuffer at the position the listener is hearing, even when
                 # the track length is unknown: restarting at zero would replay
                 # the song from the beginning on every volume change.
+                pos = self._position()
+                duration = self._current.meta["duration"]
+                if duration > 0 and pos >= duration:
+                    pos = max(0.0, float(duration) - 0.5)
                 previous = self._runner
-                barrier = self._replace_current(self._position())
+                barrier = self._replace_current(pos)
         if previous is not asyncio.current_task():
             await self._wait_predecessor(barrier)
 
@@ -378,6 +408,10 @@ class NativePlaybackSession:
         if not preserve_reference:
             self._release_entry(self._current)
             self._release_entry(self._next_entry)
+        if self._prefetch_task is not None and not self._prefetch_task.done():
+            self._prefetch_task.cancel()
+        self._prefetch_task = None
+        self._prefetched = None
         self._current = None
         self._next_entry = None
         self._pause_on_start = False
@@ -425,7 +459,7 @@ class NativePlaybackSession:
                 pending = self._next_entry
                 if pending is None:
                     return False
-                if entry_id is not None and pending.replaces_entry_id != entry_id:
+                if entry_id is not None and entry_id not in (pending.entry_id, pending.replaces_entry_id):
                     return False
                 self._next_entry = None
                 self._release_entry(pending)
@@ -434,9 +468,18 @@ class NativePlaybackSession:
                 self._paused = False
                 self._paused_at = None
                 if not self._queue:
+                    previous = self._runner
+                    if previous is not None and previous is not asyncio.current_task() and not previous.done():
+                        previous.cancel()
+                    deps: list[Awaitable[object]] = []
+                    for dep in (self._cleanup_barrier, previous):
+                        if dep is not None and not dep.done():
+                            deps.append(dep)
+                    barrier = asyncio.gather(*deps, return_exceptions=True) if deps else None
+                    self._cleanup_barrier = barrier
                     self._running = True
                     self._runner = asyncio.create_task(
-                        self._restart(self._cleanup_barrier, pending)
+                        self._restart(barrier, pending)
                     )
                     return True
                 # Dropping the parked replacement must not strand the tracks
@@ -544,6 +587,8 @@ class NativePlaybackSession:
         return self._failures >= 3 and not self._running
 
     async def _finish_close(self, previous: Awaitable[object] | None) -> None:
+        self._cancel_prefetch()
+        self._prefetched = None
         await self._wait_predecessor(previous)
         while self._retained_tasks:
             await asyncio.gather(*tuple(self._retained_tasks), return_exceptions=True)
@@ -614,10 +659,17 @@ class NativePlaybackSession:
             meta=cast(TrackMeta, metadata),
         )
 
-    async def _create(self, entry: PlaybackEntry) -> tuple[PlaybackEntry, _OwnedAudio]:
-        resolved = await asyncio.wait_for(
-            self._resolver.resolve(entry.primary), self._resolve_timeout
-        )
+    async def _create(
+        self, entry: PlaybackEntry, *, reuse_prefetch: bool = True
+    ) -> tuple[PlaybackEntry, _OwnedAudio]:
+        resolved = None
+        if reuse_prefetch and self._prefetched is not None and self._prefetched[0] == entry.entry_id:
+            resolved = self._prefetched[1]
+            self._prefetched = None
+        if resolved is None:
+            resolved = await asyncio.wait_for(
+                self._resolver.resolve(entry.primary), self._resolve_timeout
+            )
         resolved = replace(resolved, start_time=entry.start_time, volume=self._volume)
         if resolved.start_delay > 0:
             # YouTube withholds ad-bearing media URLs until the pre-roll
@@ -667,18 +719,68 @@ class NativePlaybackSession:
         else:
             await asyncio.to_thread(_OwnedAudio(audio).cleanup)
 
+    def _cancel_prefetch(self) -> None:
+        task = self._prefetch_task
+        self._prefetch_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_prefetch(self, current: PlaybackEntry) -> None:
+        self._cancel_prefetch()
+        if self._closed or not self._queue or self._repeat == "track":
+            return
+        duration = current.meta["duration"]
+        if duration <= 0:
+            return
+        remaining = float(duration) - self._position()
+        if remaining <= 4.0:
+            return
+        target = self._queue[0]
+        if self._prefetched is not None and self._prefetched[0] == target.entry_id:
+            return
+        delay = max(0.0, remaining - 15.0)
+        self._prefetch_task = asyncio.create_task(self._prefetch_next(target, delay))
+
+    async def _prefetch_next(self, target: PlaybackEntry, delay: float) -> None:
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._closed or not self._queue or self._queue[0].entry_id != target.entry_id:
+                return
+            resolved = await asyncio.wait_for(
+                self._resolver.resolve(target.primary), self._resolve_timeout
+            )
+            if not self._closed and self._queue and self._queue[0].entry_id == target.entry_id:
+                self._prefetched = (target.entry_id, resolved)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - speculative prefetch must never disrupt playback
+            return
+
     async def _prepare(
         self, entry: PlaybackEntry
     ) -> tuple[PlaybackEntry, _OwnedAudio] | None:
-        attempts = [entry, entry]
-        if entry.fallback is not None:
-            attempts.append(self._fallback_entry(entry))
-        for effective in attempts:
+        had_prefetched = (
+            self._prefetched is not None and self._prefetched[0] == entry.entry_id
+        )
+        # First attempt may reuse a prefetched ResolvedSource; second attempt forces fresh resolve.
+        for attempt_idx in range(2):
             try:
                 if not self._owned() or not self._voice_client.is_connected():
                     return None
-                return await self._create(effective)
+                return await self._create(entry, reuse_prefetch=(attempt_idx == 0))
+            except SourceResolutionError as error:
+                log.warning("Playback preparation failed (%s)", type(error).__name__)
+                if not (attempt_idx == 0 and had_prefetched):
+                    break
             except Exception as error:  # noqa: BLE001 - retry with fresh resolution, never retain signed errors
+                log.warning("Playback preparation failed (%s)", type(error).__name__)
+        if entry.fallback is not None:
+            try:
+                if not self._owned() or not self._voice_client.is_connected():
+                    return None
+                return await self._create(self._fallback_entry(entry), reuse_prefetch=False)
+            except Exception as error:  # noqa: BLE001
                 log.warning("Playback preparation failed (%s)", type(error).__name__)
         return None
 
@@ -783,6 +885,7 @@ class NativePlaybackSession:
                         await self._notify("started", entry, generation)
                         if self._generation != generation:
                             return
+                        self._schedule_prefetch(entry)
                         failed = await completion
                         if self._source is audio:
                             self._source = None
@@ -791,17 +894,10 @@ class NativePlaybackSession:
                 failed = True
             finally:
                 if audio is not None:
-                    cleanup = asyncio.create_task(asyncio.to_thread(audio.cleanup))
                     try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        try:
-                            await asyncio.shield(cleanup)
-                        except asyncio.CancelledError:
-                            # A second cancellation must not abandon the thread
-                            # or leak its exception: retain and consume it.
-                            self._retain_background_task(cleanup)
-                            raise
+                        if not audio.is_cleaned:
+                            cleanup = asyncio.create_task(asyncio.to_thread(audio.cleanup))
+                            await shield_and_retain(self._retained_tasks, cleanup)
                     finally:
                         if self._source is audio:
                             self._source = None

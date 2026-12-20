@@ -40,24 +40,52 @@ async def safe_defer(interaction: discord.Interaction, **kwargs: Any) -> bool:
     return True
 
 
+def _stop_attached_view(kwargs: dict[str, Any]) -> None:
+    view = kwargs.get("view")
+    if view is not None and hasattr(view, "stop"):
+        view.stop()
+
+
+async def _send_followup_status(interaction: discord.Interaction, *args: Any, **kwargs: Any) -> bool:
+    followup = getattr(interaction, "followup", None)
+    send = getattr(followup, "send", None) if followup is not None else None
+    if send is None:
+        _stop_attached_view(kwargs)
+        return False
+    try:
+        await send(*args, **kwargs)
+    except (discord.NotFound, discord.HTTPException):
+        _stop_attached_view(kwargs)
+        return False
+    return True
+
+
 async def safe_send_response(interaction: discord.Interaction, *args: Any, **kwargs: Any) -> bool:
     """Send an initial interaction response, absorbing stale tokens and HTTP errors."""
     response = getattr(interaction, "response", None)
     if response is None:
+        _stop_attached_view(kwargs)
         return False
     is_done = getattr(response, "is_done", None)
     if callable(is_done):
         try:
             if is_done():
-                return await safe_followup(interaction, *args, **kwargs) is not None
+                return await _send_followup_status(interaction, *args, **kwargs)
         except Exception:
             pass
     send_message = getattr(response, "send_message", None)
     if send_message is None:
+        _stop_attached_view(kwargs)
         return False
     try:
         await send_message(*args, **kwargs)
-    except (discord.NotFound, discord.InteractionResponded, discord.HTTPException):
+    except (discord.InteractionResponded, discord.HTTPException) as error:
+        if _already_acknowledged(error):
+            return await _send_followup_status(interaction, *args, **kwargs)
+        _stop_attached_view(kwargs)
+        return False
+    except discord.NotFound:
+        _stop_attached_view(kwargs)
         return False
     return True
 

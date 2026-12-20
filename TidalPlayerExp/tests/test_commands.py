@@ -234,10 +234,7 @@ async def test_queue_uses_full_snapshot_in_message_bound_queue_view(cog, native_
         def stop(self):
             pass
 
-    with (
-        patch.object(current_mod, "QueueView", RecordingQueueView),
-        patch.object(current_mod, "SimpleMenu") as simple_menu,
-    ):
+    with patch.object(current_mod, "QueueView", RecordingQueueView):
         await cog.tqueue(ctx)
 
     assert len(created_views) == 1
@@ -247,4 +244,4 @@ async def test_queue_uses_full_snapshot_in_message_bound_queue_view(cog, native_
     assert view.snapshot.queued == tuple(queue)
     assert len(view.snapshot.queued) > current_mod.MAX_ITEMS
     assert view.message is message
-    simple_menu.assert_not_called()
+    assert not hasattr(current_mod, "SimpleMenu")

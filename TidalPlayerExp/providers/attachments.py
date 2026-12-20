@@ -12,7 +12,7 @@ from ..domain.media_hosts import has_control_char
 from ..domain.models import TrackMeta
 from ..playback.errors import PlaybackUnavailable, SourceResolutionError
 from ..playback.models import ResolvedSource, SourceKind, SourceReference
-from ..ui.display import clamp_text
+from ..domain.normalization import clamp_text
 
 _MAX_ATTACHMENT_SIZE = 50 * 1024 * 1024
 _MAX_ENTRIES = 1_000

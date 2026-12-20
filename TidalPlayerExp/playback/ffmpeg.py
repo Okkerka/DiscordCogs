@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import threading
 import unicodedata
@@ -24,7 +25,6 @@ import discord
 from discord import oggparse
 
 from ..domain.media_hosts import LOOPBACK, PUBLIC, classify_media_host, has_control_char, validate_media_url
-from ._tasks import retain_task
 from ._tasks import retain_task
 from .errors import PlaybackStartError, PlaybackUnavailable
 from .models import ResolvedSource
@@ -206,19 +206,23 @@ def _default_locator() -> str:
     if configured:
         return configured
 
-    from imageio_ffmpeg._definitions import (  # type: ignore[import-untyped]
-        FNAME_PER_PLATFORM,
-        get_platform,
-    )
-
-    platform = get_platform()
-    packaged_name = FNAME_PER_PLATFORM.get(platform)
-    if packaged_name:
-        packaged = importlib.resources.files("imageio_ffmpeg.binaries").joinpath(
-            packaged_name
+    platform = sys.platform
+    try:
+        from imageio_ffmpeg._definitions import (  # type: ignore[import-untyped]
+            FNAME_PER_PLATFORM,
+            get_platform,
         )
-        if packaged.is_file() and isinstance(packaged, os.PathLike):
-            return os.fspath(packaged)
+
+        platform = get_platform()
+        packaged_name = FNAME_PER_PLATFORM.get(platform)
+        if packaged_name:
+            packaged = importlib.resources.files("imageio_ffmpeg.binaries").joinpath(
+                packaged_name
+            )
+            if packaged.is_file() and isinstance(packaged, os.PathLike):
+                return os.fspath(packaged)
+    except (ImportError, AttributeError, OSError):
+        pass
 
     if platform.startswith("win"):
         conda = Path(sys.prefix, "Library", "bin", "ffmpeg.exe")
@@ -384,6 +388,7 @@ class _FFmpegAudioSource(discord.AudioSource):
         self._copied = copied
         self._buffered: list[bytes] = []
         self._closed = False
+        self._headers_done = False
         self._state_lock = threading.Lock()
         self._read_lock = threading.Lock()
         self._current_error: PlaybackStartError | None = None
@@ -412,7 +417,13 @@ class _FFmpegAudioSource(discord.AudioSource):
             # observing that induced EOF must not report it as an external crash.
             if not self._closed:
                 try:
-                    self._failure_exit = self._process.poll()
+                    code = self._process.poll()
+                    if code is None:
+                        try:
+                            code = self._process.wait(timeout=0.05)
+                        except Exception:  # noqa: BLE001
+                            code = self._process.poll()
+                    self._failure_exit = code
                 except Exception:  # noqa: BLE001 - only a bounded exit code is diagnostic input
                     self._failure_exit = None
             self._current_error = error
@@ -432,13 +443,14 @@ class _FFmpegAudioSource(discord.AudioSource):
                 failed = True
             if failed or ended:
                 break
-            if packet.startswith((b"OpusHead", b"OpusTags")):
-                continue
+            if not self._headers_done:
+                if packet.startswith((b"OpusHead", b"OpusTags")):
+                    continue
+                self._headers_done = True
             break
 
-        with self._state_lock:
-            if self._closed:
-                return b""
+        if self._closed:
+            return b""
         if failed:
             raise self._mark_failed()
         if ended:
@@ -569,20 +581,21 @@ class FFmpegSourceFactory:
             executable = str(executable_path)
             prefix = (executable, "-hide_banner", "-loglevel", "quiet")
             version_output = self._probe((*prefix, "-version"), _PROBE_TIMEOUT_SECONDS)
-            encoders_output = self._probe(
-                (*prefix, "-encoders"), _PROBE_TIMEOUT_SECONDS
-            )
-            muxers_output = self._probe((*prefix, "-muxers"), _PROBE_TIMEOUT_SECONDS)
             version_text = version_output[:_PROBE_OUTPUT_LIMIT].decode(
                 "utf-8", "replace"
             )
+            match = _VERSION_PATTERN.match(version_text)
+            if match is None:
+                return None
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ffmpeg_probe") as pool:
+                e_fut = pool.submit(self._probe, (*prefix, "-encoders"), _PROBE_TIMEOUT_SECONDS)
+                m_fut = pool.submit(self._probe, (*prefix, "-muxers"), _PROBE_TIMEOUT_SECONDS)
+                encoders_output = e_fut.result()
+                muxers_output = m_fut.result()
             encoders_text = encoders_output[:_PROBE_OUTPUT_LIMIT].decode(
                 "utf-8", "replace"
             )
             muxers_text = muxers_output[:_PROBE_OUTPUT_LIMIT].decode("utf-8", "replace")
-            match = _VERSION_PATTERN.match(version_text)
-            if match is None:
-                return None
             return FFmpegCapability(
                 executable=executable,
                 version=match.group(1),
@@ -683,9 +696,9 @@ class FFmpegSourceFactory:
             "-reconnect_delay_max",
             "5",
             "-probesize",
-            "1048576",
+            "1048576" if source.media_only else "262144",
             "-analyzeduration",
-            "5000000",
+            "5000000" if source.media_only else "1500000",
             "-protocol_whitelist",
             "https,tls,tcp,crypto",
         ]
@@ -728,11 +741,13 @@ class FFmpegSourceFactory:
                     "2",
                     "-b:a",
                     "128k",
+                    "-compression_level",
+                    "6",
                     "-frame_duration",
                     "20",
                 )
             )
-        argv.extend(("-f", "opus", "pipe:1"))
+        argv.extend(("-page_duration", "60000", "-flush_packets", "1", "-f", "opus", "pipe:1"))
         return argv
 
     def _construct_sync(

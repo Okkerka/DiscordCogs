@@ -9,9 +9,9 @@ link-local address behind a public-looking host.
 """
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
-import unicodedata
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -21,6 +21,8 @@ BLOCKED: Final = "blocked"
 
 _LOCAL_SUFFIXES: Final = (".local", ".internal", ".localdomain", ".home.arpa")
 _BLOCKED_HOSTS: Final = frozenset({"metadata.goog"})
+_NAT64_PREFIX: Final = ipaddress.IPv6Network("64:ff9b::/96")
+_CONTROL_CHAR_RE: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _HOSTNAME: Final = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z0-9-]*[a-z][a-z0-9-]*)\Z"
 )
@@ -31,7 +33,7 @@ _DEC_PART: Final = re.compile(r"[0-9]+\Z")
 
 def has_control_char(value: str) -> bool:
     """Return True if *value* contains any Unicode control character (category Cc)."""
-    return any(unicodedata.category(character) == "Cc" for character in value)
+    return _CONTROL_CHAR_RE.search(value) is not None
 
 
 def _legacy_number(part: str) -> int | None:
@@ -101,14 +103,9 @@ def _ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
         return _legacy_ipv4(host)
 
 
-def classify_media_host(hostname: str) -> str:
-    """Classify a hostname as public, loopback, or blocked.
-
-    Loopback is reported separately because a local media source is a
-    legitimate pattern for the FFmpeg boundary, while the provider resolver
-    must never talk to the local network.
-    """
-    if not isinstance(hostname, str) or not hostname or not hostname.isascii():
+@functools.lru_cache(maxsize=256)
+def _classify_media_host_cached(hostname: str) -> str:
+    if not hostname or not hostname.isascii():
         return BLOCKED
     if hostname.startswith("[") or hostname.endswith("]"):
         if not (hostname.startswith("[") and hostname.endswith("]") and hostname.count("[") == 1 and hostname.count("]") == 1):
@@ -123,10 +120,17 @@ def classify_media_host(hostname: str) -> str:
         return LOOPBACK
     if host in _BLOCKED_HOSTS or host.endswith(_LOCAL_SUFFIXES):
         return BLOCKED
-    address = _ip_literal(host)
+    # Skip expensive ipaddress.ip_address() ValueError on normal DNS names:
+    # legacy/canonical IPv4 and IPv6 literals either contain ":" or have a
+    # leading digit in their final label.
+    last_label = host.rsplit(".", 1)[-1]
+    address = _ip_literal(host) if (":" in host or (last_label and "0" <= last_label[0] <= "9")) else None
     if address is not None:
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
+        if isinstance(address, ipaddress.IPv6Address):
+            if address.ipv4_mapped is not None:
+                address = address.ipv4_mapped
+            elif address in _NAT64_PREFIX:
+                address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
         if address.is_loopback:
             return LOOPBACK
         # is_global is False for every non-routable range, including shared
@@ -146,6 +150,18 @@ def classify_media_host(hostname: str) -> str:
     if _HOSTNAME.fullmatch(host) is None:
         return BLOCKED
     return PUBLIC
+
+
+def classify_media_host(hostname: str) -> str:
+    """Classify a hostname as public, loopback, or blocked.
+
+    Loopback is reported separately because a local media source is a
+    legitimate pattern for the FFmpeg boundary, while the provider resolver
+    must never talk to the local network.
+    """
+    if not isinstance(hostname, str):
+        return BLOCKED
+    return _classify_media_host_cached(hostname)
 
 
 def validate_media_url(

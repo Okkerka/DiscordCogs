@@ -10,18 +10,31 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from packaging.version import Version
-
 from ..playback.errors import PlaybackUnavailable, SourceResolutionError
 
-MIN_YT_DLP_VERSION = Version("2026.8.19")
+MIN_YT_DLP_VERSION = "2026.8.19"
+_VERSION_RE = re.compile(r"(\d+(?:\.\d+)*)")
+_DENO_CACHE_TTL = 60.0
+
+
+def _parse_version(raw: str) -> tuple[int, ...]:
+    """Parse leading CalVer/SemVer numeric segments without external packaging deps."""
+    match = _VERSION_RE.match(raw.strip())
+    if match is None:
+        raise ValueError("Invalid version")
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+_MIN_YT_DLP_TUPLE = _parse_version(MIN_YT_DLP_VERSION)
 _GRACE_PERIOD = 0.25
 _REAP_ATTEMPTS = 3
 _CLOSE_DEADLINE = 1.0
@@ -49,6 +62,18 @@ def _yr_attr(name: str, default: Any) -> Any:
     if yr is not None and hasattr(yr, name):
         return getattr(yr, name)
     return default
+
+def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return an allowlisted environment dict for spawned helper binaries."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in _CHILD_ENV_ALLOWLIST
+    }
+    if extra:
+        env.update(extra)
+    return env
+
 
 ProcessFactory = Callable[..., Awaitable[Any]]
 log = logging.getLogger("red.tidalplayerexp.youtube")
@@ -104,7 +129,7 @@ def _yt_dlp_installation() -> tuple[str, str]:
     if locations:
         candidates.extend(Path(location) for location in locations)
 
-    selected: tuple[Version, Path] | None = None
+    selected: tuple[tuple[int, ...], str, Path] | None = None
     for package in dict.fromkeys(candidates):
         try:
             if not package.is_absolute() or not (package / "__main__.py").is_file():
@@ -123,14 +148,15 @@ def _yt_dlp_installation() -> tuple[str, str]:
             ]
             if len(versions) != 1:
                 continue
-            version = Version(versions[0])
-            if version >= MIN_YT_DLP_VERSION and (selected is None or version > selected[0]):
-                selected = version, package.parent
+            raw_version = versions[0]
+            parsed = _parse_version(raw_version)
+            if parsed >= _MIN_YT_DLP_TUPLE and (selected is None or parsed > selected[0]):
+                selected = parsed, raw_version, package.parent
         except (OSError, ValueError, SyntaxError, UnicodeError):
             continue
     if selected is None:
         raise PlaybackUnavailable()
-    return str(selected[1]), str(selected[0])
+    return str(selected[2]), selected[1]
 
 
 def _yt_dlp_root() -> str:
@@ -174,6 +200,7 @@ class SubprocessExtractorWorker:
         self._yt_dlp_locator = yt_dlp_locator or _yt_dlp_root
         self._dependency_root_cache: str | None = None
         self._deno_cache: str | None = None
+        self._deno_cache_at: float = 0.0
         self._discovery_lock = asyncio.Lock()
         self._slots = asyncio.Semaphore(2)
         self._batch_slots = asyncio.Semaphore(1)
@@ -195,10 +222,12 @@ class SubprocessExtractorWorker:
         return cached
 
     async def resolve_dependency_root(self) -> str:
-        """Offload first-time yt-dlp discovery off the event loop."""
+        """Offload yt-dlp discovery off the event loop, re-validating if removed."""
         cached = self._dependency_root_cache
         if cached is not None:
-            return cached
+            if os.path.isdir(cached):
+                return cached
+            self._dependency_root_cache = None
         async with self._discovery_lock:
             cached = self._dependency_root_cache
             if cached is None:
@@ -221,24 +250,35 @@ class SubprocessExtractorWorker:
         return located
 
     async def resolve_deno(self) -> str:
-        """Offload Deno discovery/validation off the event loop and cache it."""
+        """Offload Deno discovery/validation off the event loop with a 60s TTL."""
         cached = self._deno_cache
         if cached is not None:
+            if (time.monotonic() - self._deno_cache_at) < _DENO_CACHE_TTL:
+                return cached
             try:
-                return await asyncio.to_thread(_validated_deno, cached)
+                validated = await asyncio.to_thread(_validated_deno, cached)
+                self._deno_cache_at = time.monotonic()
+                return validated
             except ValueError:
                 self._deno_cache = None
+                self._deno_cache_at = 0.0
         async with self._discovery_lock:
             cached = self._deno_cache
             if cached is not None:
+                if (time.monotonic() - self._deno_cache_at) < _DENO_CACHE_TTL:
+                    return cached
                 try:
-                    return await asyncio.to_thread(_validated_deno, cached)
+                    validated = await asyncio.to_thread(_validated_deno, cached)
+                    self._deno_cache_at = time.monotonic()
+                    return validated
                 except ValueError:
                     self._deno_cache = None
+                    self._deno_cache_at = 0.0
             located = await asyncio.to_thread(
                 lambda: _validated_deno(self._deno_locator())
             )
             self._deno_cache = located
+            self._deno_cache_at = time.monotonic()
             return located
 
     def common_args(self, deno: str | None, dependency_root: str) -> list[str]:
@@ -274,13 +314,7 @@ class SubprocessExtractorWorker:
 
     @staticmethod
     def _child_env() -> dict[str, str]:
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key.upper() in _CHILD_ENV_ALLOWLIST
-        }
-        env["YTDLP_NO_PLUGINS"] = "1"
-        return env
+        return child_env({"YTDLP_NO_PLUGINS": "1"})
 
     async def _spawn(self, args: list[str]) -> Any:
         async with self._state_lock:
@@ -400,10 +434,10 @@ class SubprocessExtractorWorker:
         batch_acquired = False
 
         try:
-            if batch:
-                await self._batch_slots.acquire()
-                batch_acquired = True
             async with asyncio.timeout(deadline):
+                if batch:
+                    await self._batch_slots.acquire()
+                    batch_acquired = True
                 await self._slots.acquire()
                 slot_acquired = True
                 try:
@@ -574,7 +608,7 @@ class SubprocessExtractorWorker:
         if not os_mod.path.isabs(taskkill) or not os_mod.path.isfile(taskkill):
             return True
         helper: Any | None = None
-        helper_reaped = True
+        helper_reaped = False
         asyncio_mod = _yr_attr("asyncio", asyncio)
         try:
             helper = await asyncio_mod.create_subprocess_exec(

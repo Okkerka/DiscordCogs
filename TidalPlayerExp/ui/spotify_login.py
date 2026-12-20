@@ -54,16 +54,16 @@ class SpotifyCallbackModal(discord.ui.Modal):
                 str(self.callback_url.value),
             )
         except SpotifyLoginError as error:
-            await interaction.edit_original_response(embed=_error_embed(str(error)))
+            embed = _error_embed(str(error))
         except Exception as error:
             log_provider_failure("Spotify", "OAuth completion", error)
-            await interaction.edit_original_response(
-                embed=_error_embed("Spotify authentication failed. Start the login again.")
-            )
+            embed = _error_embed("Spotify authentication failed. Start the login again.")
         else:
-            await interaction.edit_original_response(
-                embed=_success_embed("Spotify authentication successful!")
-            )
+            embed = _success_embed("Spotify authentication successful!")
+        try:
+            await interaction.edit_original_response(embed=embed)
+        except (discord.NotFound, discord.HTTPException):
+            pass
 
 
 class SpotifyLoginView(discord.ui.View):
@@ -72,6 +72,7 @@ class SpotifyLoginView(discord.ui.View):
         self.cog = cog
         self.owner_id = owner_id
         self.state = state
+        self.message: discord.Message | None = None
         button = discord.ui.Button(
             label="Finish Spotify login",
             style=discord.ButtonStyle.primary,
@@ -103,9 +104,12 @@ class SpotifyLoginView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_modal(
-            SpotifyCallbackModal(self.cog, self.owner_id)
-        )
+        try:
+            await interaction.response.send_modal(
+                SpotifyCallbackModal(self.cog, self.owner_id)
+            )
+        except (discord.NotFound, discord.InteractionResponded, discord.HTTPException):
+            pass
 
     async def on_timeout(self) -> None:
         if self.cog._spotify_login_views.get(self.owner_id) is self:
@@ -113,4 +117,14 @@ class SpotifyLoginView(discord.ui.View):
             pending = self.cog._spotify_login_states.get(self.owner_id)
             if pending is not None and pending[0] == self.state:
                 self.cog._spotify_login_states.pop(self.owner_id, None)
+        for child in self.children:
+            if isinstance(discord.ui.Button, type) and isinstance(child, discord.ui.Button):
+                child.disabled = True
+        msg = self.message
+        self.message = None
+        if msg is not None:
+            try:
+                await msg.edit(view=self)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
         self.stop()
