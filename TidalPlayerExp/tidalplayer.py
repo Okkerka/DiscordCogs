@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import secrets
 import unicodedata
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping
@@ -34,7 +35,7 @@ from .domain.models import PageResult as _PageResult
 from .domain.models import TrackMeta
 from .domain.candidates import NormalizedCandidate
 from .domain.matching import select_best_tidal_track, select_confident_youtube_tidal_track
-from .domain.identity import normalize_identity_text, recording_signature
+from .domain.identity import normalize_identity_text, recording_signature, strip_invisible_fillers
 from .domain.normalization import (
     FILTER_REGEX, ISRC_PATTERN,
     YOUTUBE_SKIP_TITLES, ensure_aware as _ensure_aware,
@@ -169,6 +170,11 @@ RECENT_TRACK_HISTORY = 50
 SPOTIFY_REDIRECT_URI = "http://127.0.0.1:2402/callback"
 SPOTIFY_OAUTH_SCOPE = "playlist-read-private playlist-read-collaborative"
 YOUTUBE_MATCH_TIMEOUT = 8.0
+YOUTUBE_TIDAL_MATCH_MAX_DURATION = 900
+_YOUTUBE_MIX_TITLE_RE = re.compile(
+    r"\b(?:\d+\s*(?:hour|hr)s?|full\s+album|megamix|non[- ]?stop|dj\s+set|compilation|playlist|mixtape|continuous\s+mix|music\s+mix|songs?\s+mix|mix\s+(?:vol|pt|part|#|\d+))\b",
+    re.IGNORECASE,
+)
 PROVIDER_RETRY_COOLDOWN = 60.0  # Lazy re-init backoff after a failed provider build.
 
 
@@ -1468,12 +1474,15 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
     ) -> YouTubeVideoMetadata:
         if not isinstance(snippet, dict) or not isinstance(snippet.get("title"), str):
             raise ValueError("Invalid video metadata")
-        title = snippet["title"].strip()
+        raw_title = snippet["title"].strip()
+        if not raw_title or raw_title.casefold() in YOUTUBE_SKIP_TITLES:
+            raise ValueError("Unavailable video")
+        title = strip_invisible_fillers(raw_title).strip() or "YouTube video"
         channel = snippet.get("videoOwnerChannelTitle") or snippet.get("channelTitle")
         if channel is not None and not isinstance(channel, str):
             raise ValueError("Invalid video metadata")
-        if not title or title.casefold() in YOUTUBE_SKIP_TITLES:
-            raise ValueError("Unavailable video")
+        if channel is not None:
+            channel = strip_invisible_fillers(channel).strip() or None
         thumbnail = None
         thumbnails = snippet.get("thumbnails")
         if isinstance(thumbnails, dict):
@@ -1524,24 +1533,45 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             "audio_resolution": None, "track_id": None, "source": "YouTube",
         }
 
+    @staticmethod
+    def _should_match_youtube_on_tidal(video: YouTubeVideoMetadata) -> bool:
+        if video.duration is not None and video.duration > YOUTUBE_TIDAL_MATCH_MAX_DURATION:
+            return False
+        if _YOUTUBE_MIX_TITLE_RE.search(video.title):
+            return False
+        norm_title = normalize_identity_text(video.title)
+        if not norm_title or norm_title == "youtube video" or len(norm_title.replace(" ", "")) < 2:
+            return False
+        return True
+
     async def _youtube_entry(self, video: YouTubeVideoMetadata, requester_id: int | None) -> PlaybackEntry:
         reference = SourceReference(SourceKind.YOUTUBE, video.video_id)
         meta = self._youtube_track_meta(video)
-        try:
-            async with asyncio.timeout(YOUTUBE_MATCH_TIMEOUT):
-                if TIDALAPI_AVAILABLE and await self.tidal.is_logged_in():
-                    results = await self.tidal.search(f"{video.title} {video.channel or ''}", filter_remixes=False)
-                    match = select_confident_youtube_tidal_track(video.title, video.channel or "", results)
-                    if match is not None:
-                        tidal_meta = await self._extract_meta(match)
-                        return PlaybackEntry(
-                            secrets.token_hex(12), SourceReference(SourceKind.TIDAL, str(match.id)),
-                            reference, tidal_meta, requester_id, fallback_meta=meta,
-                        )
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            _log_provider_failure("Tidal", "optional YouTube matching", error)
+        if self._should_match_youtube_on_tidal(video):
+            try:
+                async with asyncio.timeout(YOUTUBE_MATCH_TIMEOUT):
+                    if TIDALAPI_AVAILABLE and await self.tidal.is_logged_in():
+                        results = await self.tidal.search(f"{video.title} {video.channel or ''}", filter_remixes=False)
+                        match = select_confident_youtube_tidal_track(video.title, video.channel or "", results)
+                        if match is not None and video.duration is not None and video.duration > 0:
+                            match_dur = getattr(match, "duration", None)
+                            if (
+                                isinstance(match_dur, int)
+                                and not isinstance(match_dur, bool)
+                                and match_dur > 0
+                                and abs(match_dur - video.duration) > max(45, video.duration * 0.25)
+                            ):
+                                match = None
+                        if match is not None:
+                            tidal_meta = await self._extract_meta(match)
+                            return PlaybackEntry(
+                                secrets.token_hex(12), SourceReference(SourceKind.TIDAL, str(match.id)),
+                                reference, tidal_meta, requester_id, fallback_meta=meta,
+                            )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                _log_provider_failure("Tidal", "optional YouTube matching", error)
         return PlaybackEntry(secrets.token_hex(12), reference, None, meta, requester_id)
 
     @playback_request()

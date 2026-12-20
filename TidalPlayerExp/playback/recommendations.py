@@ -240,6 +240,8 @@ class RecommendationsMixin:
             return candidates
         log.info("Last.fm returned no usable Tidal matches; using Tidal search fallback.")
         fallback_query = f"{meta.get('artist', '')} {meta.get('title', '')}".strip()
+        if not normalize_identity_text(fallback_query):
+            return []
         fallback = await self._tidal_suggestion_search(fallback_query)
         fallback_candidates: List[Any] = []
         for track in fallback:
@@ -271,12 +273,22 @@ class RecommendationsMixin:
         values = meta or {}
         if values.get("source") == "Uploaded file":
             return ""
+        duration = values.get("duration")
+        if (
+            values.get("source") == "YouTube"
+            and isinstance(duration, int)
+            and not isinstance(duration, bool)
+            and duration > 900
+        ):
+            return ""
         track_id = str(values.get("track_id") or "")
         if track_id:
             return f"id:{track_id}"
         title = normalize_identity_text(values.get("title"))
+        if not title or title == "youtube video" or len(title.replace(" ", "")) < 2:
+            return ""
         artist = normalize_identity_text(values.get("artist"))
-        return f"text:{artist}\x00{title}" if title or artist else ""
+        return f"text:{artist}\x00{title}"
 
     def _cached_recommendations(self, guild_id: int, meta: TrackMeta | None) -> List[Any]:
         source = self._recommendation_source(meta)

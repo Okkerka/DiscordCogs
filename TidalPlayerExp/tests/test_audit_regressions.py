@@ -713,3 +713,135 @@ async def test_fetch_youtube_oembed_parses_and_handles_errors() -> None:
     )
     err_sess = SimpleNamespace(closed=False, get=lambda url, params=None: _Resp(404, {}))
     assert await fetch_youtube_oembed("abcdefghijk", session=err_sess) is None
+
+
+@pytest.mark.asyncio
+async def test_hangul_filler_youtube_title_skips_tidal_and_recommendations(cog, monkeypatch: pytest.MonkeyPatch) -> None:
+    from TidalPlayerExp.domain.identity import normalize_identity_text
+    from TidalPlayerExp.playback.models import SourceKind
+    from TidalPlayerExp.providers.youtube_api import fetch_youtube_oembed
+    from TidalPlayerExp.providers.youtube_resolver import metadata_from_mapping
+
+    filler_title = "\u3164" * 16
+    filler_channel = "\u1160" * 36 + "\u1d52"
+    assert normalize_identity_text(filler_title) == ""
+
+    meta = metadata_from_mapping(
+        {"id": "NiVGIh8XS4U", "title": filler_title, "channel": filler_channel, "duration": 3627}
+    )
+    assert meta.title == "YouTube video"
+    assert meta.channel == "o"
+
+    class _Resp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self, content_type=None):
+            return {"title": filler_title, "author_name": "\u3164" * 5, "thumbnail_url": "https://i.ytimg.com/vi/NiVGIh8XS4U/hqdefault.jpg"}
+
+    sess = SimpleNamespace(closed=False, get=lambda url, params=None: _Resp())
+    assert await fetch_youtube_oembed("NiVGIh8XS4U", session=sess) == (
+        "YouTube video",
+        None,
+        "https://i.ytimg.com/vi/NiVGIh8XS4U/hqdefault.jpg",
+    )
+
+    search_mock = AsyncMock(return_value=[])
+    monkeypatch.setattr(type(cog.tidal), "is_logged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(type(cog.tidal), "search", search_mock)
+    yt_entry = await cog._youtube_entry(meta, requester_id=7)
+    assert yt_entry.primary.kind is SourceKind.YOUTUBE
+    search_mock.assert_not_awaited()
+    assert cog._recommendation_source(yt_entry.meta) == ""
+
+    # Purely invisible filler search query must not hit tidalapi session.search
+    from unittest.mock import MagicMock
+
+    sync_search = MagicMock(return_value={"tracks": []})
+    from TidalPlayerExp.providers.tidal_handler import TidalHandler
+
+    handler = TidalHandler(cog.bot, cog.tokens)
+    handler.session = SimpleNamespace(search=sync_search)
+    assert await handler.search(filler_title) == []
+    sync_search.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_long_youtube_mix_and_duration_mismatch_guards(cog, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    from TidalPlayerExp.playback.models import SourceKind
+    from TidalPlayerExp.providers.youtube_resolver import YouTubeVideoMetadata
+
+    search_mock = AsyncMock(return_value=[])
+    monkeypatch.setattr(type(cog.tidal), "is_logged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(type(cog.tidal), "search", search_mock)
+
+    # Long YouTube video (> 900s) skips TIDAL matching & recommendations
+    long_video = YouTubeVideoMetadata("abcdefghijk", "Chill Study Beats", "Artist", 3627, None)
+    long_entry = await cog._youtube_entry(long_video, requester_id=1)
+    assert long_entry.primary.kind is SourceKind.YOUTUBE
+    search_mock.assert_not_awaited()
+    assert cog._recommendation_source(long_entry.meta) == ""
+
+    # Explicit mix title skips TIDAL matching even when duration is unknown/short
+    mix_video = YouTubeVideoMetadata("abcdefghijk", "1 Hour Chill Music Mix", "DJ Channel", 600, None)
+    mix_entry = await cog._youtube_entry(mix_video, requester_id=1)
+    assert mix_entry.primary.kind is SourceKind.YOUTUBE
+    search_mock.assert_not_awaited()
+
+    # Normal track still attempts TIDAL matching
+    normal_video = YouTubeVideoMetadata("abcdefghijk", "Song (Extended Mix)", "Artist", 240, None)
+    await cog._youtube_entry(normal_video, requester_id=1)
+    assert search_mock.await_count == 1
+
+    # Duration mismatch rejects a 180s TIDAL match for a 700s YouTube video
+    short_track = SimpleNamespace(
+        id=99, name="Real Song", full_name="Real Song", duration=180,
+        artist=SimpleNamespace(name="Real Artist"),
+        artists=[SimpleNamespace(name="Real Artist")],
+    )
+    monkeypatch.setattr(type(cog.tidal), "search", AsyncMock(return_value=[short_track]))
+    long_song = YouTubeVideoMetadata("abcdefghijk", "Real Song", "Real Artist", 700, None)
+    result = await cog._youtube_entry(long_song, requester_id=1)
+    assert result.primary.kind is SourceKind.YOUTUBE
+
+
+def test_commands_use_app_commands_range_for_integer_slash_options() -> None:
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = (
+        "from __future__ import annotations\n"
+        "import discord\n"
+        "from discord import app_commands\n"
+        "from discord.ext import commands\n"
+        "class T(commands.Cog):\n"
+        "    @commands.hybrid_command()\n"
+        "    async def volume_command(self, ctx: commands.Context, percent: app_commands.Range[int, 0, 150] | None = None) -> None: pass\n"
+        "    @commands.hybrid_command()\n"
+        "    async def remove_command(self, ctx: commands.Context, index: app_commands.Range[int, 1]) -> None: pass\n"
+        "    @commands.hybrid_command()\n"
+        "    async def move_command(self, ctx: commands.Context, index: app_commands.Range[int, 1], destination: app_commands.Range[int, 1]) -> None: pass\n"
+        "vp = T.volume_command.app_command.parameters[0]\n"
+        "assert vp.type is discord.AppCommandOptionType.integer and vp.min_value == 0 and vp.max_value == 150 and not vp.required, vp\n"
+        "rp = T.remove_command.app_command.parameters[0]\n"
+        "assert rp.type is discord.AppCommandOptionType.integer and rp.min_value == 1 and rp.required, rp\n"
+        "mp = T.move_command.app_command.parameters\n"
+        "assert all(p.type is discord.AppCommandOptionType.integer and p.min_value == 1 and p.required for p in mp), mp\n"
+    )
+    res = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    import re
+
+    src = (Path(__file__).resolve().parents[1] / "commands.py").read_text(encoding="utf-8")
+    assert re.search(r"(?<!app_)commands\.Range\b", src) is None
+    assert "app_commands.Range[int, 0, 150]" in src
+    assert "app_commands.Range[int, 1]" in src

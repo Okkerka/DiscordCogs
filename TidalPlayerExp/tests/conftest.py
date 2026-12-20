@@ -363,6 +363,7 @@ def _make_redbot_stub(fake_config: FakeConfig) -> types.ModuleType:
     redbot.core.app_commands.CheckFailure = type("AppCheckFailure", (Exception,), {})
     redbot.core.app_commands.describe = staticmethod(lambda **kwargs: (lambda f: f))
     redbot.core.app_commands.default_permissions = staticmethod(lambda **kwargs: (lambda f: f))
+    redbot.core.app_commands.Range = _FakeCommands.Range
 
     class _FakeRed:
         async def get_shared_api_tokens(self, service: str) -> dict:

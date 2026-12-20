@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlsplit
 
+from ..domain.identity import strip_invisible_fillers
 from ..domain.media_hosts import has_control_char, validate_media_url
 from ..domain.normalization import clamp_text
 from ..playback import ResolvedSource, SourceKind, SourceReference
@@ -62,7 +63,9 @@ _YOUTUBE_MEDIA_DOMAINS: Final = (
 
 def _safe_display(value: object, limit: int) -> str:
     raw = str(value or "")
-    text = raw if raw.isascii() else unicodedata.normalize("NFKC", raw)
+    text = raw if raw.isascii() else unicodedata.normalize("NFKC", strip_invisible_fillers(raw))
+    if not text.isascii():
+        text = strip_invisible_fillers(text)
     # Strip invisible/format (Cf) and replace control (Cc) characters with spaces.
     chars: list[str] = []
     for char in text:
@@ -185,6 +188,16 @@ def metadata_from_mapping(payload: object) -> YouTubeVideoMetadata:
             raise TypeError
         if channel is not None and not isinstance(channel, str):
             raise TypeError
+        if title.strip():
+            try:
+                title = _safe_display(title, _MAX_TITLE)
+            except ValueError:
+                title = "YouTube video"
+        if channel is not None:
+            try:
+                channel = _safe_display(channel, _MAX_CHANNEL)
+            except ValueError:
+                channel = None
         return YouTubeVideoMetadata(video_id, title, channel, payload.get("duration"), payload.get("thumbnail"))
     except Exception:  # noqa: BLE001 - provider output is untrusted
         raise ValueError from None

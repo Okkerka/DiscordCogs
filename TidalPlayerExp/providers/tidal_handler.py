@@ -563,7 +563,9 @@ class TidalHandler:
         api_query = " ".join(str(query or "").split()).strip()
         if not api_query:
             return []
-        normalized_query = normalize_identity_text(api_query) or api_query.casefold()
+        normalized_query = normalize_identity_text(api_query)
+        if not normalized_query:
+            return []
         cache_key = f"{normalized_query}:{filter_remixes}"
         if not cache:
             if not self.session:

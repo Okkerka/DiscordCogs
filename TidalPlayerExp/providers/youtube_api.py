@@ -7,6 +7,8 @@ from typing import Any
 
 import aiohttp
 
+from ..domain.identity import strip_invisible_fillers
+
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
 YOUTUBE_OEMBED_URL = "https://www.youtube.com/oembed"
 _API_TIMEOUT = 15.0
@@ -104,14 +106,20 @@ async def fetch_youtube_oembed(
                 data = await response.json(content_type=None)
         if not isinstance(data, dict):
             return None
-        title = data.get("title")
-        if not isinstance(title, str) or not title.strip():
+        raw_title = data.get("title")
+        if not isinstance(raw_title, str) or not raw_title.strip():
             return None
-        author = data.get("author_name")
+        title = strip_invisible_fillers(raw_title).strip() or "YouTube video"
+        raw_author = data.get("author_name")
+        author = (
+            strip_invisible_fillers(raw_author).strip() or None
+            if isinstance(raw_author, str) and raw_author.strip()
+            else None
+        )
         thumb = data.get("thumbnail_url")
         return (
-            title.strip(),
-            author.strip() if isinstance(author, str) and author.strip() else None,
+            title,
+            author,
             thumb if isinstance(thumb, str) and thumb else None,
         )
     except asyncio.CancelledError:
