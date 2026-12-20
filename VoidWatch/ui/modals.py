@@ -226,7 +226,7 @@ class ArbitrationFilterModal(ui.Modal, title="Arbitration Yield & Mission Filter
         placeholder="e.g. Interception, Mirror Defense, Defense",
     )
 
-    def __init__(self, extras_view: ExtrasSettingsView, current: ArbitrationPrefs) -> None:
+    def __init__(self, extras_view: FissureDashboardView | ExtrasSettingsView, current: ArbitrationPrefs) -> None:
         super().__init__(timeout=180)
         self.extras_view = extras_view
         self.min_ve_input.default = str(current.min_ve_per_min) if current.min_ve_per_min > 0 else "0"
@@ -272,7 +272,12 @@ class CycleSettingsModal(ui.Modal, title="Cetus Night & Baro Lead Times"):
         placeholder="2",
     )
 
-    def __init__(self, extras_view: ExtrasSettingsView, cycles: CyclePrefs, baro: BaroPrefs) -> None:
+    def __init__(
+        self,
+        extras_view: FissureDashboardView | ExtrasSettingsView,
+        cycles: CyclePrefs,
+        baro: BaroPrefs,
+    ) -> None:
         super().__init__(timeout=180)
         self.extras_view = extras_view
         self.cetus_lead_input.default = str(cycles.cetus_night_lead_minutes)

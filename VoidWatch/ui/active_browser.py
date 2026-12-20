@@ -25,10 +25,12 @@ class ActiveFissuresView(_GuardedPanelView):
         *,
         initial_filter: str = "matching",
         from_dashboard: bool = False,
+        back_tab: str = "fissures",
     ) -> None:
         super().__init__(cog, author_id, guild_id)
         self.filter_mode = initial_filter
         self.from_dashboard = from_dashboard
+        self.back_tab = back_tab
         self.rebuild()
 
     def _arbi_lines(self) -> tuple[str, list[str]]:
@@ -181,6 +183,7 @@ class ActiveFissuresView(_GuardedPanelView):
                     self.author_id,
                     self.guild_id,
                     settings=settings,
+                    initial_tab=self.back_tab,
                 )
                 dashboard.message = interaction.message
                 await interaction.response.edit_message(view=dashboard)

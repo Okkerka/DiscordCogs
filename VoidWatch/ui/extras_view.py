@@ -199,9 +199,10 @@ class ExtrasSettingsView(_GuardedPanelView):
 
         async def _on_arbi_tiers(i: discord.Interaction) -> None:
             cur = self.settings.extras.arbitration
+            selected = tuple(arbi_select.values)
             await self.cog.update_user_extras(
                 self.author_id,
-                arbitration=ArbitrationPrefs(cur.enabled, tuple(arbi_select.values), cur.min_ve_per_min, cur.missions),
+                arbitration=ArbitrationPrefs(bool(selected), selected, cur.min_ve_per_min, cur.missions),
             )
             await self.refresh(i)
 
@@ -224,10 +225,10 @@ class ExtrasSettingsView(_GuardedPanelView):
         )
 
         async def _on_inv(i: discord.Interaction) -> None:
-            cur = self.settings.extras.invasions
+            selected = tuple(inv_select.values)
             await self.cog.update_user_extras(
                 self.author_id,
-                invasions=InvasionPrefs(cur.enabled, tuple(inv_select.values)),
+                invasions=InvasionPrefs(bool(selected), selected),
             )
             await self.refresh(i)
 
@@ -272,7 +273,7 @@ class ExtrasSettingsView(_GuardedPanelView):
             await self.cog.update_user_extras(
                 self.author_id,
                 cycles=CyclePrefs(
-                    cur.enabled,
+                    cur.cetus_night or bool(cambion or vallis or duviri),
                     cur.cetus_night_lead_minutes,
                     cur.cetus_night,
                     tuple(cambion),
@@ -352,14 +353,20 @@ class MissedRecapView(_GuardedPanelView):
 
             settings = await self.cog.get_or_create_user(self.author_id)
             self.stop()
-            dash = FissureDashboardView(self.cog, self.author_id, self.guild_id, settings=settings)
+            dash = FissureDashboardView(
+                self.cog,
+                self.author_id,
+                self.guild_id,
+                settings=settings,
+                initial_tab="settings",
+            )
             dash.message = i.message
             await i.response.edit_message(view=dash)
 
         container.add_item(
             ui.ActionRow(
                 _make_button("Clear Recap", _clear, style=discord.ButtonStyle.danger, disabled=not missed),
-                _make_button("Back to Dashboard", _back),
+                _make_button("Back to Settings", _back),
             )
         )
         self.add_item(container)

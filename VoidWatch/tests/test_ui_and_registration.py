@@ -167,10 +167,14 @@ async def test_dashboard_editor_and_browser_payloads_and_interaction_check(cog, 
     )
     await cog.save_user(s1)
 
-    dash = FissureDashboardView(cog, author_id=10, guild_id=1, settings=s1)
-    assert _count_components(dash) <= 40
-    assert _total_text_chars(dash) <= 4000
-    assert dash.to_components()
+    for tab in ("fissures", "arbitrations", "world", "settings"):
+        dash = FissureDashboardView(cog, author_id=10, guild_id=1, settings=s1, initial_tab=tab)
+        assert _count_components(dash) <= 40
+        assert _total_text_chars(dash) <= 4000
+        assert dash.to_components()
+        dash.stop()
+
+    dash = FissureDashboardView(cog, author_id=10, guild_id=1, settings=s1, initial_tab="fissures")
 
     editor = RuleEditorView(cog, author_id=10, guild_id=1, existing_rule=s1.rules[0])
     assert _count_components(editor) <= 40
@@ -258,3 +262,41 @@ async def test_voidwatch_command_reloads_persisted_settings(cog, fake_bot):
     assert sent_views and isinstance(sent_views[0], FissureDashboardView)
     assert [r.name for r in sent_views[0].settings.rules] == ["SP Omnia"]
     sent_views[0].stop()
+
+
+@pytest.mark.asyncio
+async def test_arbitration_tier_buttons_auto_enable_and_disable(cog, fake_bot):
+    u1 = fake_bot.make_user(50)
+    guild = fake_bot.make_guild(1, members={50: u1})
+    await cog._save_allowed_guilds({"1": {"required_role_id": None, "allowed_channel_ids": [], "custom_presets": {}}})
+    s = UserSettings(user_id=50)
+    await cog.save_user(s)
+
+    dash = FissureDashboardView(cog, author_id=50, guild_id=1, settings=s, initial_tab="arbitrations")
+    interaction = SimpleNamespace(
+        guild=guild,
+        guild_id=1,
+        channel_id=10,
+        user=u1,
+        response=AsyncMock(),
+    )
+    # Starting from OFF, clicking B enables ONLY B (no surprise extra tiers)
+    await dash.toggle_arbi_tiers(interaction, ("B",))
+    updated = cog.matcher.get_user(50)
+    assert updated is not None
+    assert updated.extras.arbitration.enabled is True
+    assert updated.extras.arbitration.tiers == ("B",)
+
+    # Clicking S adds S in canonical order
+    await dash.toggle_arbi_tiers(interaction, ("S",))
+    updated = cog.matcher.get_user(50)
+    assert updated is not None
+    assert updated.extras.arbitration.tiers == ("S", "B")
+
+    # Toggling all off auto-disables alerts
+    await dash.toggle_arbi_tiers(interaction, ("S", "B"))
+    updated = cog.matcher.get_user(50)
+    assert updated is not None
+    assert updated.extras.arbitration.enabled is False
+    assert updated.extras.arbitration.tiers == ()
+    dash.stop()
