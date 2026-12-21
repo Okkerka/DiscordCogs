@@ -475,10 +475,24 @@ class FissureDashboardView(_GuardedPanelView):
         cy = ex.cycles
 
         inv_txt = ", ".join(INVASION_REWARD_LABELS.get(r, r) for r in inv.rewards) if inv.enabled and inv.rewards else "OFF"
-        cy_parts: list[str] = []
+        plains_parts: list[str] = []
         if cy.enabled:
             if cy.cetus_night:
-                cy_parts.append(f"Cetus Night (-{cy.cetus_night_lead_minutes}m)")
+                plains_parts.append(
+                    f"Night (-{cy.cetus_night_lead_minutes}m)" if cy.cetus_night_lead_minutes > 0 else "Night (on start)"
+                )
+            if cy.cetus_day:
+                plains_parts.append("Day")
+        plains_live = self.cog.extras_poller.cycles.get("cetus")
+        plains_live_txt = (
+            f" *(live: {plains_live.state.title()}, ends <t:{plains_live.expiry_ts}:R>)*"
+            if plains_live is not None and plains_live.expiry_ts > time.time()
+            else ""
+        )
+        plains_txt = (", ".join(plains_parts) if plains_parts else "OFF") + plains_live_txt
+
+        cy_parts: list[str] = []
+        if cy.enabled:
             if cy.cambion_states:
                 cy_parts.append(f"Cambion: {'/'.join(cy.cambion_states)}")
             if cy.vallis_states:
@@ -497,7 +511,8 @@ class FissureDashboardView(_GuardedPanelView):
             ui.TextDisplay(
                 f"**Baro Ki'Teer:** {baro_txt}\n"
                 f"**Rare Invasions:** {inv_txt}\n"
-                f"**Open-World Cycles:** {cy_txt}"
+                f"**Plains of Eidolon:** {plains_txt}\n"
+                f"**Other Cycles:** {cy_txt}"
             )
         )
 
@@ -511,14 +526,15 @@ class FissureDashboardView(_GuardedPanelView):
 
         async def _toggle_cetus(i: discord.Interaction) -> None:
             cur = self.settings.extras.cycles
-            new_cetus = not cur.cetus_night
-            new_enabled = new_cetus or bool(cur.cambion_states or cur.vallis_states or cur.duviri_states)
+            new_night = not cur.cetus_night
+            new_enabled = new_night or cur.cetus_day or bool(cur.cambion_states or cur.vallis_states or cur.duviri_states)
             await self.cog.update_user_extras(
                 self.author_id,
                 cycles=CyclePrefs(
                     enabled=new_enabled,
                     cetus_night_lead_minutes=cur.cetus_night_lead_minutes,
-                    cetus_night=new_cetus,
+                    cetus_night=new_night,
+                    cetus_day=cur.cetus_day,
                     cambion_states=cur.cambion_states,
                     vallis_states=cur.vallis_states,
                     duviri_states=cur.duviri_states,
@@ -537,7 +553,7 @@ class FissureDashboardView(_GuardedPanelView):
                     style=discord.ButtonStyle.success if baro.enabled else discord.ButtonStyle.secondary,
                 ),
                 _make_button(
-                    f"Cetus Night: {'ON' if cy.cetus_night else 'OFF'}",
+                    f"Plains Night: {'ON' if cy.cetus_night else 'OFF'}",
                     _toggle_cetus,
                     style=discord.ButtonStyle.success if cy.cetus_night else discord.ButtonStyle.secondary,
                 ),
@@ -570,7 +586,18 @@ class FissureDashboardView(_GuardedPanelView):
         inv_select.callback = _on_inv
         container.add_item(ui.ActionRow(inv_select))
 
-        cycle_options: list[discord.SelectOption] = []
+        cycle_options: list[discord.SelectOption] = [
+            discord.SelectOption(
+                label="Plains of Eidolon: Night",
+                value="cetus:night",
+                default=(cy.enabled and cy.cetus_night),
+            ),
+            discord.SelectOption(
+                label="Plains of Eidolon: Day",
+                value="cetus:day",
+                default=(cy.enabled and cy.cetus_day),
+            ),
+        ]
         for s in CAMBION_STATES:
             cycle_options.append(
                 discord.SelectOption(
@@ -597,32 +624,40 @@ class FissureDashboardView(_GuardedPanelView):
             )
 
         cycle_select = ui.Select(
-            placeholder="Cambion / Vallis / Duviri cycles (auto-enables)",
+            placeholder="World cycles (Plains, Cambion, Vallis, Duviri)",
             min_values=0,
             max_values=len(cycle_options),
             options=cycle_options,
         )
 
         async def _on_cycles(i: discord.Interaction) -> None:
+            cetus_night = False
+            cetus_day = False
             cambion: list[str] = []
             vallis: list[str] = []
             duviri: list[str] = []
             for val in cycle_select.values:
                 world, st = val.split(":", 1)
-                if world == "cambion":
+                if world == "cetus":
+                    if st == "night":
+                        cetus_night = True
+                    elif st == "day":
+                        cetus_day = True
+                elif world == "cambion":
                     cambion.append(st)
                 elif world == "vallis":
                     vallis.append(st)
                 elif world == "duviri":
                     duviri.append(st)
             cur = self.settings.extras.cycles
-            new_enabled = cur.cetus_night or bool(cambion or vallis or duviri)
+            new_enabled = bool(cetus_night or cetus_day or cambion or vallis or duviri)
             await self.cog.update_user_extras(
                 self.author_id,
                 cycles=CyclePrefs(
                     enabled=new_enabled,
                     cetus_night_lead_minutes=cur.cetus_night_lead_minutes,
-                    cetus_night=cur.cetus_night,
+                    cetus_night=cetus_night,
+                    cetus_day=cetus_day,
                     cambion_states=tuple(cambion),
                     vallis_states=tuple(vallis),
                     duviri_states=tuple(duviri),

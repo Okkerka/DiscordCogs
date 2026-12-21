@@ -14,7 +14,7 @@ High-efficiency **Red-DiscordBot** cog (`3.5.24+`, Python `3.11+`, zero extra pi
   - **Arbitrations:** Parses `browse.wf/arbys.txt` (with `warframestat.us` fallback), `arbyTiers.js` tiers (`S`–`F`), and `arbi.guide` expected **Vitus Essence/min** & difficulty notes — filter by tier, min VE/min, or mission.
   - **Rare Invasions:** Orokin Catalyst, Orokin Reactor, Forma, Exilus Adapter, Mutalist Alad V Nav Coordinate.
   - **Baro Ki'Teer:** Arrival alert + configurable departure reminder (default 2h before exit).
-  - **Open-World & Duviri Cycles:** Plains of Eidolon Night lead-time warning, Cambion Drift (`fass`/`vome`), Orb Vallis (`warm`/`cold`), and Duviri Spirals (`joy`/`anger`/`envy`/`sorrow`/`fear`).
+  - **Open-World & Duviri Cycles:** Plains of Eidolon (`Day` + `Night` with configurable lead-time warning), Cambion Drift (`fass`/`vome`), Orb Vallis (`warm`/`cold`), and Duviri Spirals (`joy`/`anger`/`envy`/`sorrow`/`fear`).
 - **Meta Presets, Server Preset Packs & `VW1:` Share Codes:** One-click starter rules plus owner-curated `[p]vwset preset` packs and bomb-safe `VW1:` import/export codes.
 
 ## Folder Structure

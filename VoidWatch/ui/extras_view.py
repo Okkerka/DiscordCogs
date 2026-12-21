@@ -62,7 +62,9 @@ class ExtrasSettingsView(_GuardedPanelView):
         inv_list = ", ".join(INVASION_REWARD_LABELS.get(r, r) for r in inv.rewards) if inv.rewards else "none"
         cy_parts: list[str] = []
         if cy.cetus_night:
-            cy_parts.append(f"Cetus Night (-{cy.cetus_night_lead_minutes}m)")
+            cy_parts.append(f"Plains Night (-{cy.cetus_night_lead_minutes}m)")
+        if cy.cetus_day:
+            cy_parts.append("Plains Day")
         if cy.cambion_states:
             cy_parts.append(f"Cambion: {'/'.join(cy.cambion_states)}")
         if cy.vallis_states:
@@ -127,27 +129,31 @@ class ExtrasSettingsView(_GuardedPanelView):
             await self.cog.update_user_extras(
                 self.author_id,
                 cycles=CyclePrefs(
-                    not cur.enabled,
-                    cur.cetus_night_lead_minutes,
-                    cur.cetus_night,
-                    cur.cambion_states,
-                    cur.vallis_states,
-                    cur.duviri_states,
+                    enabled=not cur.enabled,
+                    cetus_night_lead_minutes=cur.cetus_night_lead_minutes,
+                    cetus_night=cur.cetus_night,
+                    cetus_day=cur.cetus_day,
+                    cambion_states=cur.cambion_states,
+                    vallis_states=cur.vallis_states,
+                    duviri_states=cur.duviri_states,
                 ),
             )
             await self.refresh(i)
 
         async def _toggle_cetus(i: discord.Interaction) -> None:
             cur = self.settings.extras.cycles
+            new_night = not cur.cetus_night
+            new_enabled = new_night or cur.cetus_day or bool(cur.cambion_states or cur.vallis_states or cur.duviri_states)
             await self.cog.update_user_extras(
                 self.author_id,
                 cycles=CyclePrefs(
-                    True if not cur.cetus_night else cur.enabled,
-                    cur.cetus_night_lead_minutes,
-                    not cur.cetus_night,
-                    cur.cambion_states,
-                    cur.vallis_states,
-                    cur.duviri_states,
+                    enabled=new_enabled,
+                    cetus_night_lead_minutes=cur.cetus_night_lead_minutes,
+                    cetus_night=new_night,
+                    cetus_day=cur.cetus_day,
+                    cambion_states=cur.cambion_states,
+                    vallis_states=cur.vallis_states,
+                    duviri_states=cur.duviri_states,
                 ),
             )
             await self.refresh(i)
@@ -175,7 +181,7 @@ class ExtrasSettingsView(_GuardedPanelView):
                     style=discord.ButtonStyle.success if ex.cycles.enabled else discord.ButtonStyle.secondary,
                 ),
                 _make_button(
-                    f"Cetus Night: {'ON' if ex.cycles.cetus_night else 'OFF'}",
+                    f"Plains Night: {'ON' if ex.cycles.cetus_night else 'OFF'}",
                     _toggle_cetus,
                     style=discord.ButtonStyle.primary if ex.cycles.cetus_night else discord.ButtonStyle.secondary,
                 ),
@@ -235,8 +241,19 @@ class ExtrasSettingsView(_GuardedPanelView):
         inv_select.callback = _on_inv
         container.add_item(ui.ActionRow(inv_select))
 
-        # Row 4: Combined Cycle States Select (Cambion, Vallis, Duviri — 9 options total)
-        cycle_options: list[discord.SelectOption] = []
+        # Row 4: Combined Cycle States Select (Plains, Cambion, Vallis, Duviri — 11 options total)
+        cycle_options: list[discord.SelectOption] = [
+            discord.SelectOption(
+                label="Plains of Eidolon: Night",
+                value="cetus:night",
+                default=(ex.cycles.enabled and ex.cycles.cetus_night),
+            ),
+            discord.SelectOption(
+                label="Plains of Eidolon: Day",
+                value="cetus:day",
+                default=(ex.cycles.enabled and ex.cycles.cetus_day),
+            ),
+        ]
         for s in CAMBION_STATES:
             cycle_options.append(
                 discord.SelectOption(label=f"Cambion: {s.title()}", value=f"cambion:{s}", default=s in ex.cycles.cambion_states)
@@ -258,12 +275,19 @@ class ExtrasSettingsView(_GuardedPanelView):
         )
 
         async def _on_cycles(i: discord.Interaction) -> None:
+            cetus_night = False
+            cetus_day = False
             cambion: list[str] = []
             vallis: list[str] = []
             duviri: list[str] = []
             for val in cycle_select.values:
                 world, st = val.split(":", 1)
-                if world == "cambion":
+                if world == "cetus":
+                    if st == "night":
+                        cetus_night = True
+                    elif st == "day":
+                        cetus_day = True
+                elif world == "cambion":
                     cambion.append(st)
                 elif world == "vallis":
                     vallis.append(st)
@@ -273,12 +297,13 @@ class ExtrasSettingsView(_GuardedPanelView):
             await self.cog.update_user_extras(
                 self.author_id,
                 cycles=CyclePrefs(
-                    cur.cetus_night or bool(cambion or vallis or duviri),
-                    cur.cetus_night_lead_minutes,
-                    cur.cetus_night,
-                    tuple(cambion),
-                    tuple(vallis),
-                    tuple(duviri),
+                    enabled=bool(cetus_night or cetus_day or cambion or vallis or duviri),
+                    cetus_night_lead_minutes=cur.cetus_night_lead_minutes,
+                    cetus_night=cetus_night,
+                    cetus_day=cetus_day,
+                    cambion_states=tuple(cambion),
+                    vallis_states=tuple(vallis),
+                    duviri_states=tuple(duviri),
                 ),
             )
             await self.refresh(i)
@@ -305,7 +330,7 @@ class ExtrasSettingsView(_GuardedPanelView):
         container.add_item(
             ui.ActionRow(
                 _make_button("Arbi VE/min & Mission", _open_arbi_modal, style=discord.ButtonStyle.primary),
-                _make_button("Cetus & Baro Timers", _open_cycle_modal),
+                _make_button("Plains & Baro Timers", _open_cycle_modal),
                 _make_button("Back to Dashboard", _back),
             )
         )

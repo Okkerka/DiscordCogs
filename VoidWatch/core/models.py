@@ -422,7 +422,7 @@ class CycleState:
 class ExtraAlertEvent:
     """Normalized non-fissure alert event routed through the DM dispatcher."""
 
-    kind: str  # "arbitration" | "invasion" | "baro_arrive" | "baro_depart" | "cycle"
+    kind: str  # "arbitration" | "invasion" | "baro_arrive" | "baro_depart" | "cycle" | "cycle_lead"
     key: str
     title: str
     body: str
@@ -529,6 +529,7 @@ class CyclePrefs:
     enabled: bool = False
     cetus_night_lead_minutes: int = 5
     cetus_night: bool = False
+    cetus_day: bool = False
     cambion_states: tuple[str, ...] = ()
     vallis_states: tuple[str, ...] = ()
     duviri_states: tuple[str, ...] = ()
@@ -548,6 +549,7 @@ class CyclePrefs:
             enabled=bool(raw.get("enabled", False)),
             cetus_night_lead_minutes=lead,
             cetus_night=bool(raw.get("cetus_night", False)),
+            cetus_day=bool(raw.get("cetus_day", False)),
             cambion_states=cambion,
             vallis_states=vallis,
             duviri_states=duviri,
@@ -558,6 +560,7 @@ class CyclePrefs:
             "enabled": self.enabled,
             "cetus_night_lead_minutes": self.cetus_night_lead_minutes,
             "cetus_night": self.cetus_night,
+            "cetus_day": self.cetus_day,
             "cambion_states": list(self.cambion_states),
             "vallis_states": list(self.vallis_states),
             "duviri_states": list(self.duviri_states),
@@ -601,7 +604,7 @@ class ExtraAlertPrefs:
         if self.baro.enabled:
             sources.add("baro")
         if self.cycles.enabled:
-            if self.cycles.cetus_night:
+            if self.cycles.cetus_night or self.cycles.cetus_day:
                 sources.add("cetus")
             if self.cycles.cambion_states:
                 sources.add("cambion")

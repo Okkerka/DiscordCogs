@@ -509,11 +509,31 @@ def build_extra_events(
             continue
         if world == "cetus":
             if cy.state == "day":
-                title = "Plains of Eidolon — Night Soon"
-                body = f"Night begins <t:{cy.expiry_ts}:R> (<t:{cy.expiry_ts}:t>)"
-            else:
-                title = "Plains of Eidolon — Night Now"
-                body = f"Ends <t:{cy.expiry_ts}:R>"
+                events.append(
+                    ExtraAlertEvent(
+                        kind="cycle",
+                        key=f"cycle:cetus:{cy.cycle_id}:day",
+                        title="Plains of Eidolon — Day Now",
+                        body=f"Ends <t:{cy.expiry_ts}:R>",
+                        accent_color=0x1ABC9C,
+                        expiry_ts=cy.expiry_ts,
+                        payload=cy,
+                    )
+                )
+                events.append(
+                    ExtraAlertEvent(
+                        kind="cycle_lead",
+                        key=f"cycle:cetus:{cy.cycle_id}:night_lead",
+                        title="Plains of Eidolon — Night Soon",
+                        body=f"Night begins <t:{cy.expiry_ts}:R> (<t:{cy.expiry_ts}:t>)",
+                        accent_color=0x1ABC9C,
+                        expiry_ts=cy.expiry_ts,
+                        payload=cy,
+                    )
+                )
+                continue
+            title = "Plains of Eidolon — Night Now"
+            body = f"Ends <t:{cy.expiry_ts}:R>"
         elif world == "cambion":
             title = f"Cambion Drift — {cy.state.title()} Cycle"
             body = f"Ends <t:{cy.expiry_ts}:R>"

@@ -258,9 +258,9 @@ class ArbitrationFilterModal(ui.Modal, title="Arbitration Yield & Mission Filter
         await self.extras_view.refresh(interaction)
 
 
-class CycleSettingsModal(ui.Modal, title="Cetus Night & Baro Lead Times"):
+class CycleSettingsModal(ui.Modal, title="Plains Night & Baro Lead Times"):
     cetus_lead_input = ui.TextInput(
-        label="Cetus Night warning lead minutes (0–30)",
+        label="Plains of Eidolon Night lead mins (0–30)",
         required=False,
         max_length=4,
         placeholder="5",
@@ -302,6 +302,7 @@ class CycleSettingsModal(ui.Modal, title="Cetus Night & Baro Lead Times"):
                 enabled=cur_c.enabled,
                 cetus_night_lead_minutes=cetus_lead,
                 cetus_night=cur_c.cetus_night,
+                cetus_day=cur_c.cetus_day,
                 cambion_states=cur_c.cambion_states,
                 vallis_states=cur_c.vallis_states,
                 duviri_states=cur_c.duviri_states,

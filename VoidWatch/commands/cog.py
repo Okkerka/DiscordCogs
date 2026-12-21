@@ -493,12 +493,12 @@ class VoidWatch(UserCommandsMixin, AdminCommandsMixin, commands.Cog):
         changed = len(pruned) != len(self._seen_extras)
         self._seen_extras = pruned
 
+        per_user_lead_kinds = ("baro_depart", "cycle_lead")
+
         if not self._extras_seeded:
             for ev in events:
-                # Don't seed baro_depart / day-state cetus warnings that aren't active yet
-                if ev.kind in ("baro_depart",):
-                    continue
-                if ev.kind == "cycle" and ev.payload.world == "cetus" and ev.payload.state == "day":
+                # Don't seed lead-time warnings that may fire later in the same cycle
+                if ev.kind in per_user_lead_kinds:
                     continue
                 self._seen_extras[ev.key] = ev.expiry_ts
             self._extras_seeded = True
@@ -507,24 +507,35 @@ class VoidWatch(UserCommandsMixin, AdminCommandsMixin, commands.Cog):
             log.info("Cold-seeded %d world alert events without alerting.", len(events))
             return events
 
-        candidate_events = [ev for ev in events if ev.key not in self._seen_extras]
+        candidate_events = [
+            ev
+            for ev in events
+            if ev.kind in per_user_lead_kinds or ev.key not in self._seen_extras
+        ]
         if not candidate_events:
             if changed:
                 await self.config.seen_extras.set(self._seen_extras)
             return events
 
-        matches = self.matcher.match_extra_events(candidate_events, now_ts=now_ts)
-        # Mark matched non-lead events and general events as seen so they don't re-fire
+        raw_matches = self.matcher.match_extra_events(candidate_events, now_ts=now_ts)
+        matches: dict[int, list[ExtraAlertEvent]] = {}
+        for uid, evs in raw_matches.items():
+            deliver: list[ExtraAlertEvent] = []
+            for ev in evs:
+                if ev.kind in per_user_lead_kinds:
+                    ukey = f"{ev.key}:u:{uid}"
+                    if ukey not in self._seen_extras:
+                        deliver.append(ev)
+                        self._seen_extras[ukey] = ev.expiry_ts
+                        changed = True
+                else:
+                    deliver.append(ev)
+            if deliver:
+                matches[uid] = deliver
+
+        # Mark non-lead events globally seen so they don't re-fire
         for ev in candidate_events:
-            if ev.kind == "baro_depart":
-                if any(any(m.key == ev.key for m in evs) for evs in matches.values()):
-                    self._seen_extras[ev.key] = ev.expiry_ts
-                    changed = True
-            elif ev.kind == "cycle" and ev.payload.world == "cetus" and ev.payload.state == "day":
-                if any(any(m.key == ev.key for m in evs) for evs in matches.values()):
-                    self._seen_extras[ev.key] = ev.expiry_ts
-                    changed = True
-            else:
+            if ev.kind not in per_user_lead_kinds:
                 self._seen_extras[ev.key] = ev.expiry_ts
                 changed = True
 

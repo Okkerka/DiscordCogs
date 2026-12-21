@@ -33,6 +33,7 @@ INVASION_REWARD_OPTIONS: tuple[tuple[str, str], ...] = (
 
 INVASION_REWARD_LABELS: dict[str, str] = dict(INVASION_REWARD_OPTIONS)
 
+CETUS_STATES: tuple[str, ...] = ("day", "night")
 CAMBION_STATES: tuple[str, ...] = ("fass", "vome")
 VALLIS_STATES: tuple[str, ...] = ("warm", "cold")
 DUVIRI_STATES: tuple[str, ...] = ("joy", "anger", "envy", "sorrow", "fear")

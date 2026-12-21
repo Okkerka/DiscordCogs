@@ -79,6 +79,7 @@ DEFAULT_USER: dict[str, Any] = {
             "enabled": False,
             "cetus_night_lead_minutes": 5,
             "cetus_night": False,
+            "cetus_day": False,
             "cambion_states": [],
             "vallis_states": [],
             "duviri_states": [],

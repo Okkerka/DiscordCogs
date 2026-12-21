@@ -182,9 +182,133 @@ def test_extras_matching_arbi_invasions_baro_and_cycles():
     matched = matcher.match_extra_events(events, now_ts=now)
     assert 2 not in matched
     kinds_u1 = {ev.kind for ev in matched[1]}
-    assert kinds_u1 == {"arbitration", "invasion", "baro_arrive", "baro_depart", "cycle"}
+    assert kinds_u1 == {"arbitration", "invasion", "baro_arrive", "baro_depart", "cycle_lead", "cycle"}
     assert sum(1 for ev in matched[1] if ev.kind == "invasion") == 1
-    assert sum(1 for ev in matched[1] if ev.kind == "cycle") == 2
+    assert sum(1 for ev in matched[1] if ev.kind == "cycle") == 1  # duviri
+    assert sum(1 for ev in matched[1] if ev.kind == "cycle_lead") == 1  # cetus night soon
+
+
+def test_plains_of_eidolon_day_and_night_matching():
+    now = time.time()
+    day_cycle = parse_cycle_payload(
+        "cetus",
+        {
+            "id": "poe_day_1",
+            "state": "day",
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now + 240)),  # 4m left
+        },
+        now_ts=now,
+    )
+    night_cycle = parse_cycle_payload(
+        "cetus",
+        {
+            "id": "poe_night_1",
+            "state": "night",
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now + 1800)),
+        },
+        now_ts=now,
+    )
+
+    day_events = build_extra_events(arbitration=None, invasions=[], baro=None, cycles={"cetus": day_cycle}, now_ts=now)
+    assert {(e.kind, e.title) for e in day_events} == {
+        ("cycle", "Plains of Eidolon — Day Now"),
+        ("cycle_lead", "Plains of Eidolon — Night Soon"),
+    }
+
+    night_events = build_extra_events(arbitration=None, invasions=[], baro=None, cycles={"cetus": night_cycle}, now_ts=now)
+    assert [(e.kind, e.title) for e in night_events] == [("cycle", "Plains of Eidolon — Night Now")]
+
+    matcher = RuleMatcher()
+    u_day = UserSettings(
+        user_id=10,
+        extras=ExtraAlertPrefs(cycles=CyclePrefs(enabled=True, cetus_day=True, cetus_night=False)),
+    )
+    u_night_lead = UserSettings(
+        user_id=11,
+        extras=ExtraAlertPrefs(cycles=CyclePrefs(enabled=True, cetus_day=False, cetus_night=True, cetus_night_lead_minutes=5)),
+    )
+    u_night_now = UserSettings(
+        user_id=12,
+        extras=ExtraAlertPrefs(cycles=CyclePrefs(enabled=True, cetus_day=False, cetus_night=True, cetus_night_lead_minutes=0)),
+    )
+    matcher.load_all([u_day, u_night_lead, u_night_now])
+    assert matcher.needed_extra_sources(now_ts=now) == {"cetus"}
+
+    day_matches = matcher.match_extra_events(day_events, now_ts=now)
+    assert [e.title for e in day_matches[10]] == ["Plains of Eidolon — Day Now"]
+    assert [e.title for e in day_matches[11]] == ["Plains of Eidolon — Night Soon"]
+    assert 12 not in day_matches
+
+    night_matches = matcher.match_extra_events(night_events, now_ts=now)
+    assert 10 not in night_matches
+    assert 11 not in night_matches
+    assert [e.title for e in night_matches[12]] == ["Plains of Eidolon — Night Now"]
+
+
+@pytest.mark.asyncio
+async def test_plains_lead_time_dedup_is_per_user(cog, fake_bot, monkeypatch):
+    user_a = fake_bot.make_user(101)
+    user_b = fake_bot.make_user(102)
+    fake_bot.make_guild(1, members={101: user_a, 102: user_b})
+    await cog._save_allowed_guilds({"1": {"required_role_id": None, "allowed_channel_ids": [], "custom_presets": {}}})
+
+    if cog._poll_task is not None:
+        cog._poll_task.cancel()
+        try:
+            await cog._poll_task
+        except BaseException:
+            pass
+        cog._poll_task = None
+
+    await cog.update_user_extras(
+        101,
+        cycles=CyclePrefs(enabled=True, cetus_night=True, cetus_night_lead_minutes=15),
+    )
+    await cog.update_user_extras(
+        102,
+        cycles=CyclePrefs(enabled=True, cetus_night=True, cetus_night_lead_minutes=5),
+    )
+
+    now = time.time()
+    # Start during Plains Day with 10 minutes left: only User A (15m lead) matches.
+    day_10m = parse_cycle_payload(
+        "cetus",
+        {
+            "id": "poe_shared_1",
+            "state": "day",
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now + 600)),
+        },
+        now_ts=now,
+    )
+    # Later, 4 minutes left on the SAME cycle_id: User B (5m lead) matches, User A must NOT get duped.
+    day_4m = parse_cycle_payload(
+        "cetus",
+        {
+            "id": "poe_shared_1",
+            "state": "day",
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now + 240)),
+        },
+        now_ts=now,
+    )
+    ev_10m = build_extra_events(arbitration=None, invasions=[], baro=None, cycles={"cetus": day_10m}, now_ts=now)
+    ev_4m = build_extra_events(arbitration=None, invasions=[], baro=None, cycles={"cetus": day_4m}, now_ts=now)
+
+    monkeypatch.setattr(cog.extras_poller, "poll_needed", AsyncMock(side_effect=[ev_10m, ev_10m, ev_4m]))
+
+    # Cold-seed sends 0 DMs and does NOT block future lead warnings
+    await cog.run_extras_cycle()
+    assert user_a.send.await_count == 0
+    assert user_b.send.await_count == 0
+
+    # 10m left: User A gets alerted once; User B does not yet match
+    await cog.run_extras_cycle()
+    assert user_a.send.await_count == 1
+    assert user_b.send.await_count == 0
+
+    # 4m left (same cycle_id): User B gets alerted once; User A is NOT alerted again
+    await cog.run_extras_cycle()
+    assert user_a.send.await_count == 1
+    assert user_b.send.await_count == 1
 
 
 @pytest.mark.asyncio

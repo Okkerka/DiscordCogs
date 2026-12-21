@@ -363,16 +363,26 @@ class RuleMatcher:
                     if extras.baro.enabled and extras.baro.before_departure_hours > 0:
                         if ev.payload.expiry_ts - now <= extras.baro.before_departure_hours * 3600:
                             per_user[settings.user_id].append(ev)
+                elif ev.kind == "cycle_lead" and isinstance(ev.payload, CycleState):
+                    cy = extras.cycles
+                    c = ev.payload
+                    if (
+                        cy.enabled
+                        and c.world == "cetus"
+                        and cy.cetus_night
+                        and cy.cetus_night_lead_minutes > 0
+                        and 0 < c.expiry_ts - now <= cy.cetus_night_lead_minutes * 60
+                    ):
+                        per_user[settings.user_id].append(ev)
                 elif ev.kind == "cycle" and isinstance(ev.payload, CycleState):
                     cy = extras.cycles
                     if not cy.enabled:
                         continue
                     c = ev.payload
-                    if c.world == "cetus" and cy.cetus_night:
-                        if c.state == "day" and cy.cetus_night_lead_minutes > 0:
-                            if 0 < c.expiry_ts - now <= cy.cetus_night_lead_minutes * 60:
-                                per_user[settings.user_id].append(ev)
-                        elif c.state == "night" and cy.cetus_night_lead_minutes == 0:
+                    if c.world == "cetus":
+                        if c.state == "day" and cy.cetus_day:
+                            per_user[settings.user_id].append(ev)
+                        elif c.state == "night" and cy.cetus_night and cy.cetus_night_lead_minutes == 0:
                             per_user[settings.user_id].append(ev)
                     elif c.world == "cambion" and c.state in cy.cambion_states:
                         per_user[settings.user_id].append(ev)
