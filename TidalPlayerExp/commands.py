@@ -196,7 +196,7 @@ class PlaybackCommands:
             return
         if session is not None and session.snapshot().current is not None:
             return
-        message = await self._clear_controller(guild_id)
+        message = self._clear_controller_state(guild_id)
         if message is not None:
             try:
                 await message.delete()

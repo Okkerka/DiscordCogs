@@ -243,8 +243,8 @@ class ControllerLifecycleMixin:
             position=position,
         )
 
-    def _clear_controller_locked(self, guild_id: int) -> discord.Message | None:
-        """Pop controller state while holding ``_controller_lock(guild_id)``."""
+    def _clear_controller_state(self, guild_id: int) -> discord.Message | None:
+        """Synchronously clear controller state on the event loop without waiting on REST locks."""
         self._stop_controller_view(guild_id)
         message = self._controller_messages.pop(guild_id, None)
         self._controller_meta.pop(guild_id, None)
@@ -252,11 +252,6 @@ class ControllerLifecycleMixin:
         self._controller_last_refresh.pop(guild_id, None)
         self._current_entries.pop(guild_id, None)
         return message
-
-    async def _clear_controller(self, guild_id: int) -> discord.Message | None:
-        """Synchronously clear controller state under the guild controller lock."""
-        async with self._controller_lock(guild_id):
-            return self._clear_controller_locked(guild_id)
 
     def _schedule_message_delete(self, message: discord.Message) -> None:
         retain_task(self._tasks, asyncio.create_task(_delete_message_safe(message)))

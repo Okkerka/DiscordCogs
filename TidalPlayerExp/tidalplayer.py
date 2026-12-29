@@ -616,7 +616,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             cancel_event.set()
         self._cancel_guild_background_tasks(guild_id)
         async with self._controller_lock(guild_id):
-            message = self._clear_controller_locked(guild_id)
+            message = self._clear_controller_state(guild_id)
             self._playback_channels.pop(guild_id, None)
         self._recent_track_ids.pop(guild_id, None)
         self._recent_track_signatures.pop(guild_id, None)
@@ -753,7 +753,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         if rec_task is not None and not rec_task.done():
             rec_task.cancel()
         self._cancel_controller_progress(guild_id)
-        message = await self._clear_controller(guild_id)
+        message = self._clear_controller_state(guild_id)
         if message is not None:
             await _delete_message_safe(message)
         if previous is not None and generation == self._guild_generations[guild_id] and not self._closing:

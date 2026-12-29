@@ -68,17 +68,18 @@ def test_guild_default_interactive_search(cog):
 # --- Schema version field presence ------------------------------------------
 
 def test_oauth_field_names_present(mod):
-    """OAuth field names referenced in the cog must match the stored names."""
-    # These are the string literals used in tidalsetup_login and refresh_tokens.
-    # They must never be renamed without a migration.
-    expected_fields = {"token_type", "access_token", "refresh_token", "expiry_time"}
-    cog_source = open(mod.__file__, encoding="utf-8").read()
-    for field in expected_fields:
-        assert field in cog_source, (
-            f"OAuth field '{field}' missing from tidalplayer.py source — "
-            "rename without migration would silently lose credentials"
-        )
+    """OAuth field names referenced in schema/token/handler modules must match stored names."""
+    from pathlib import Path
 
+    pkg_root = Path(mod.__file__).resolve().parent
+    expected_fields = {"token_type", "access_token", "refresh_token", "expiry_time"}
+    for rel_path in ("config_schema.py", "providers/tokens.py", "providers/tidal_handler.py"):
+        source = (pkg_root / rel_path).read_text(encoding="utf-8")
+        for field in expected_fields:
+            assert field in source, (
+                f"OAuth field '{field}' missing from {rel_path} — "
+                "rename without migration would silently lose credentials"
+            )
 
 # --- Migration ---------------------------------------------------------------
 
