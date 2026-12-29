@@ -6,13 +6,6 @@ on:
       - "TidalPlayer/**"
       - "TidalPlayerExp/**"
       - ".github/workflows/tidalplayer-tests.yml"
-  push:
-    branches:
-      - test/perplexity-write
-    paths:
-      - "TidalPlayer/**"
-      - "TidalPlayerExp/**"
-      - ".github/workflows/tidalplayer-tests.yml"
 
 permissions:
   contents: read
