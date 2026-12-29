@@ -14,7 +14,6 @@ import secrets
 import unicodedata
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping
 from collections import OrderedDict, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from itertools import islice
@@ -64,6 +63,7 @@ from .playback.runtime_repair import DENO_VERSION, ManagedRuntime, RuntimeRepair
 from .playback.backend import NativePlaybackBackend
 from .playback.recommendations import RecommendationsMixin
 from .playback.voice_runtime import initialize_voice_runtime
+from .providers._runtime import BoundedBlockingExecutor
 from .providers.tidal_source import CompositeSourceResolver, TidalSourceResolver
 from .providers.public_audio import PublicAudioResolver
 from .providers.attachments import AttachmentResolver
@@ -219,7 +219,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         "_spotify_login_views", "_spotify_commit_lock", "_pending_spotify_token_info",
         "_admission_generations", "_autoplay_cache", "_guild_settings_cache", "_queue_views",
         "_lastfm_api_key", "_lastfm_key_loaded", "_lastfm_similar_cache",
-        "_ext_executor", "_ext_executor_slots",
+        "_ext_runner",
         "runtime", "attachment_resolver",
     )
 
@@ -248,8 +248,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._autoplay_cache: Dict[int, bool] = {}
         self._guild_settings_cache: Dict[Tuple[int, str], bool] = {}
         self._queue_views: WeakSet[QueueView] = WeakSet()
-        self._ext_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tidal_ext_io")
-        self._ext_executor_slots = asyncio.BoundedSemaphore(2)
+        self._ext_runner = BoundedBlockingExecutor(max_workers=2, thread_name_prefix="tidal_ext_io")
         self._current_entries: Dict[int, PlaybackEntry] = {}
         self.sp: Optional[Any] = None
         self._spotify_auth_manager: Optional[Any] = None
@@ -313,28 +312,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         """Run Spotify/YouTube Data API calls on an isolated executor so Tidal is never starved."""
         if getattr(self.tidal._run_blocking, "__func__", None) is not _ORIGINAL_TIDAL_RUN_BLOCKING:
             return await self.tidal._run_blocking(func, timeout=timeout)
-        if timeout <= 0:
-            raise asyncio.TimeoutError
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        await asyncio.wait_for(self._ext_executor_slots.acquire(), timeout=timeout)
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            self._ext_executor_slots.release()
-            raise asyncio.TimeoutError
-        try:
-            future = loop.run_in_executor(self._ext_executor, func)
-        except BaseException:
-            self._ext_executor_slots.release()
-            raise
-
-        def _completed(completed: asyncio.Future[Any]) -> None:
-            self._ext_executor_slots.release()
-            if not completed.cancelled():
-                completed.exception()
-
-        future.add_done_callback(_completed)
-        return await _await_detached(future, timeout=remaining)
+        return await self._ext_runner.run(func, timeout=timeout)
 
     async def cog_load(self) -> None:
         """Initialize with a deadline and unwind even before Red owns the cog."""
@@ -463,7 +441,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         if self._persistent_view is not None:
             self._persistent_view.stop()
             self._persistent_view = None
-        self._ext_executor.shutdown(wait=False, cancel_futures=True)
+        self._ext_runner.shutdown()
 
         self.sp = None
         self._spotify_auth_manager = None

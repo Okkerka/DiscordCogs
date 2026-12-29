@@ -7,7 +7,6 @@ import logging
 import sys
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,6 +28,7 @@ except ImportError:
 from ..domain.identity import normalize_identity_text, strip_invisible_fillers
 from ..domain.models import PageResult as _PageResult
 from ..domain.normalization import FILTER_REGEX, ensure_aware as _ensure_aware, utc_now as _utc_now
+from ._runtime import BoundedBlockingExecutor, await_detached
 from .tokens import TokenService, TokenSnapshot
 
 log = logging.getLogger("red.tidalplayerexp")
@@ -78,15 +78,6 @@ def discard_task_exception(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
-async def await_detached(awaitable: Any, timeout: float | None = None) -> Any:
-    """Await a task/future without cancelling it when the caller times out or cancels."""
-    future = asyncio.ensure_future(awaitable)
-    done, _ = await asyncio.wait((future,), timeout=timeout)
-    if not done:
-        raise asyncio.TimeoutError
-    return future.result()
-
-
 def _harden_session_timeouts(session: Any, timeout: float = 15.0) -> None:
     """Attach a default request timeout to tidalapi's requests.Session."""
     req_session = getattr(session, "request_session", None)
@@ -123,8 +114,7 @@ class TidalHandler:
     __slots__ = (
         "bot", "tokens", "session", "_refresh_task", "api_semaphore",
         "bg_semaphore", "_login_cache", "_login_cache_time", "_last_forced_refresh",
-        "_cache", "_inflight", "_refresh_lock", "_executor",
-        "_executor_slots",
+        "_cache", "_inflight", "_refresh_lock", "_runner",
     )
 
     def __init__(self, bot: Any, tokens: TokenService):
@@ -144,10 +134,21 @@ class TidalHandler:
         self._cache: Dict[str, OrderedDict[str, Tuple[Any, float]]] = {}
         self._inflight: Dict[Tuple[str, str], asyncio.Task[Any]] = {}
         self._refresh_lock = asyncio.Lock()
-        self._executor = ThreadPoolExecutor(
+        self._runner = BoundedBlockingExecutor(
             max_workers=TIDAL_EXECUTOR_WORKERS, thread_name_prefix="tidal_io"
         )
-        self._executor_slots = asyncio.BoundedSemaphore(TIDAL_EXECUTOR_WORKERS)
+
+    @property
+    def _executor(self) -> Any:
+        return self._runner.executor
+
+    @_executor.setter
+    def _executor(self, value: Any) -> None:
+        self._runner.executor = value
+
+    @property
+    def _executor_slots(self) -> asyncio.BoundedSemaphore:
+        return self._runner.slots
 
     def _get_cached(self, category: str, key: str) -> Any:
         bucket = self._cache.get(category)
@@ -239,28 +240,7 @@ class TidalHandler:
         return await self._coalesce(category, key, fetcher)
 
     async def _run_blocking(self, func: Callable[[], Any], timeout: float = 10.0) -> Any:
-        if timeout <= 0:
-            raise asyncio.TimeoutError
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        await asyncio.wait_for(self._executor_slots.acquire(), timeout=timeout)
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            self._executor_slots.release()
-            raise asyncio.TimeoutError
-        try:
-            future = loop.run_in_executor(self._executor, func)
-        except BaseException:
-            self._executor_slots.release()
-            raise
-
-        def _completed(completed: asyncio.Future[Any]) -> None:
-            self._executor_slots.release()
-            if not completed.cancelled():
-                completed.exception()
-
-        future.add_done_callback(_completed)
-        return await await_detached(future, timeout=remaining)
+        return await self._runner.run(func, timeout=timeout)
 
     async def _await_device_login(self, future: Any, login_url: Any) -> None:
         expires_in = getattr(login_url, "expires_in", None)
@@ -455,7 +435,7 @@ class TidalHandler:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._inflight.clear()
         self._refresh_task = None
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._runner.shutdown()
 
     async def logout(self) -> None:
         """Atomically clear persisted and in-memory OAuth state."""
