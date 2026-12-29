@@ -854,3 +854,433 @@ def test_info_json_pins_davey_below_0_2() -> None:
     info_path = Path(__file__).resolve().parents[1] / "info.json"
     info = json.loads(info_path.read_text(encoding="utf-8"))
     assert "davey>=0.1.0,<0.2" in info["requirements"]
+
+
+@pytest.mark.asyncio
+async def test_session_prefetch_updates_on_queue_repeat_and_pause_mutations() -> None:
+    from TidalPlayerExp.playback.models import PlaybackEntry, ResolvedSource, SourceKind, SourceReference
+    from TidalPlayerExp.playback.session import NativePlaybackSession
+
+    resolved_ids: list[str] = []
+
+    class _Resolver:
+        async def resolve(self, ref):
+            resolved_ids.append(ref.identifier)
+            await asyncio.sleep(0.01)
+            return ResolvedSource(f"https://example.com/{ref.identifier}.opus", {}, codec="opus", duration=14)
+
+        async def close(self):
+            pass
+
+    class _Audio:
+        def read(self):
+            return b""
+
+        def is_opus(self):
+            return True
+
+        def cleanup(self):
+            pass
+
+    class _Factory:
+        async def create(self, resolved):
+            return _Audio()
+
+        async def close(self):
+            pass
+
+    class _Sink:
+        async def track_started(self, gid, entry):
+            pass
+
+        async def track_failed(self, gid, entry, reason):
+            pass
+
+        async def queue_ended(self, gid, entry):
+            pass
+
+    class _VC:
+        def __init__(self):
+            self.channel = SimpleNamespace(id=77)
+            self.guild = SimpleNamespace(voice_client=self)
+            self._after = None
+
+        def is_connected(self):
+            return True
+
+        def play(self, source, *, after=None):
+            self._after = after
+
+        def stop(self):
+            pass
+
+        def pause(self):
+            pass
+
+        def resume(self):
+            pass
+
+        async def disconnect(self, force=True):
+            pass
+
+    def _entry(i: int, dur: int = 14) -> PlaybackEntry:
+        return PlaybackEntry(
+            f"e{i}",
+            SourceReference(SourceKind.YOUTUBE, f"vid{i:08d}"),
+            None,
+            {
+                "title": f"Song {i}", "artist": f"Artist {i}", "album": None,
+                "duration": dur, "quality": "YouTube", "image": None,
+                "share_url": None, "audio_resolution": None, "track_id": i,
+            },
+            1,
+        )
+
+    sess = NativePlaybackSession(1, _VC(), _Resolver(), _Factory(), _Sink())
+    try:
+        # Track 1 starts alone; mid-song enqueue(e2) must trigger prefetch.
+        await sess.enqueue(_entry(1, dur=14))
+        for _ in range(50):
+            if sess._source is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert sess._prefetched is None
+        await sess.enqueue(_entry(2, dur=14))
+        for _ in range(50):
+            if sess._prefetched is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert sess._prefetched is not None and sess._prefetched[0] == "e2"
+
+        # playnext(e99) invalidates stale e2 and prefetches e99.
+        await sess.enqueue(_entry(99, dur=14), next_up=True)
+        assert sess._prefetched is None
+        for _ in range(50):
+            if sess._prefetched is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert sess._prefetched is not None and sess._prefetched[0] == "e99"
+
+        # remove(1) drops e99 and prefetches e2 again.
+        await sess.remove(1)
+        assert sess._prefetched is None
+        for _ in range(50):
+            if sess._prefetched is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert sess._prefetched is not None and sess._prefetched[0] == "e2"
+
+        # repeat=track invalidates prefetch; repeat=off restores it.
+        await sess.set_repeat("track")
+        assert sess._prefetched is None
+        assert sess._prefetch_task is None
+        await sess.set_repeat("off")
+        for _ in range(50):
+            if sess._prefetched is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert sess._prefetched is not None and sess._prefetched[0] == "e2"
+
+        # Pausing cancels any active prefetch task; resuming reschedules when needed.
+        await sess.enqueue(_entry(50, dur=14), next_up=True)
+        assert await sess.set_paused(True) is True
+        assert sess._prefetch_task is None
+        assert await sess.set_paused(False) is True
+        for _ in range(50):
+            if sess._prefetched is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert sess._prefetched is not None and sess._prefetched[0] == "e50"
+    finally:
+        await sess.close()
+
+
+@pytest.mark.asyncio
+async def test_paginate_items_bounds_with_num_tracks_and_fetches_concurrently(cog) -> None:
+    import threading
+    import time
+
+    # 12-track album with num_tracks=12 makes exactly 1 request (no trailing empty page).
+    calls_12: list[tuple[int, int]] = []
+
+    class _Album12:
+        num_tracks = 12
+
+        def items(self, limit=100, offset=0, sparse_album=True):
+            calls_12.append((offset, limit))
+            return [SimpleNamespace(id=i) for i in range(offset, min(offset + limit, 12))]
+
+    res_12 = await cog.tidal.get_items(_Album12())
+    assert len(res_12) == 12
+    assert calls_12 == [(0, 12)]
+
+    # 250-track playlist makes exactly 3 calls and runs pages 1 & 2 concurrently.
+    calls_250: list[tuple[int, int]] = []
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    class _Playlist250:
+        num_tracks = 250
+
+        def items(self, limit=100, offset=0, sparse_album=True):
+            nonlocal active, peak
+            with lock:
+                calls_250.append((offset, limit))
+                active += 1
+                peak = max(peak, active)
+            try:
+                if offset > 0:
+                    time.sleep(0.04)
+                return [SimpleNamespace(id=i) for i in range(offset, min(offset + limit, 250))]
+            finally:
+                with lock:
+                    active -= 1
+
+    res_250 = await cog.tidal.get_items(_Playlist250())
+    assert [item.id for item in res_250] == list(range(250))
+    assert sorted(calls_250) == [(0, 100), (100, 100), (200, 50)]
+    assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_sliding_window_preserves_order_and_cancels_inflight_on_capacity(cog, native_session, monkeypatch) -> None:
+    from TidalPlayerExp.playback.models import PlaybackEntry, SourceKind, SourceReference
+    from TidalPlayerExp.providers.youtube_resolver import YouTubeVideoMetadata
+
+    progress = SimpleNamespace(edit=AsyncMock())
+    ctx = SimpleNamespace(
+        guild=SimpleNamespace(id=1),
+        author=SimpleNamespace(id=7),
+        channel=SimpleNamespace(id=2),
+        send=AsyncMock(return_value=progress),
+    )
+    enqueued_ids: list[int] = []
+    cancelled_items: list[int] = []
+    started_items: list[int] = []
+
+    async def _resolve_item(item, _proc, _filter, _prov):
+        started_items.append(item)
+        try:
+            # Make item 1 slower than item 2 so out-of-order completion would reorder without the window queue.
+            await asyncio.sleep(0.04 if item == 1 else 0.005)
+        except asyncio.CancelledError:
+            cancelled_items.append(item)
+            raise
+        meta = {
+            "title": f"Song {item}", "artist": "Artist", "album": None,
+            "duration": 100, "quality": "LOSSLESS", "image": None,
+            "share_url": None, "audio_resolution": None, "track_id": item,
+        }
+        return SimpleNamespace(id=item, video_quality=None), meta
+
+    async def _enqueue(entry):
+        enqueued_ids.append(entry.meta["track_id"])
+        return True
+
+    cog.check_ready = AsyncMock(return_value=True)
+    cog._prepare_playback_session = AsyncMock(return_value=native_session)
+    cog._resolve_and_extract = AsyncMock(side_effect=_resolve_item)
+    cog._refresh_controller = AsyncMock()
+    native_session.enqueue.side_effect = _enqueue
+    cog.backend = SimpleNamespace(get=AsyncMock(return_value=native_session), close=AsyncMock())
+
+    await cog._process_track_list(ctx, list(range(1, 11)), "Spotify PL", lambda x: x, provider="Spotify")
+    assert enqueued_ids == list(range(1, 11))
+
+    # YouTube playlist sliding window: preserves order and cancels remaining tasks on full queue.
+    yt_enqueued: list[str] = []
+    yt_cancelled: list[str] = []
+    hold_tail = asyncio.Event()
+    videos = [YouTubeVideoMetadata(f"vid{i:08d}", f"Title {i}", "Chan", 120, None) for i in range(12)]
+    fake_yt = SimpleNamespace(
+        fetch_playlist_items=AsyncMock(return_value={
+            "items": [
+                {"snippet": {"title": v.title, "channelTitle": "Chan", "resourceId": {"videoId": v.video_id}}}
+                for v in videos
+            ]
+        })
+    )
+    import TidalPlayerExp.tidalplayer as tp_mod
+    monkeypatch.setattr(tp_mod, "YouTubeDataClient", type(fake_yt))
+    cog.yt = fake_yt
+    cog._youtube_ready = AsyncMock(return_value=True)
+
+    async def _yt_entry(video, requester_id):
+        idx = int(video.video_id[3:])
+        try:
+            if idx == 0:
+                await asyncio.sleep(0.03)
+            elif idx <= 2:
+                await asyncio.sleep(0.005)
+            else:
+                await hold_tail.wait()
+        except asyncio.CancelledError:
+            yt_cancelled.append(video.video_id)
+            raise
+        return PlaybackEntry(
+            video.video_id, SourceReference(SourceKind.YOUTUBE, video.video_id), None,
+            cog._youtube_track_meta(video), requester_id,
+        )
+
+    async def _yt_enqueue(entry, next_up=False):
+        yt_enqueued.append(entry.entry_id)
+        return len(yt_enqueued) <= 2
+
+    cog._youtube_entry = AsyncMock(side_effect=_yt_entry)
+    native_session.enqueue.side_effect = _yt_enqueue
+
+    await cog._handle_youtube_playlist(ctx, "PLsliding")
+    assert yt_enqueued == ["vid00000000", "vid00000001", "vid00000002"]
+    assert yt_cancelled  # remaining in-flight tasks cancelled deterministically via aclose()
+
+
+@pytest.mark.asyncio
+async def test_prime_track_cache_called_on_youtube_recommendation_and_autoplay(cog, monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from TidalPlayerExp.playback.models import PlaybackEntry, SourceKind, SourceReference
+    from TidalPlayerExp.providers.youtube_resolver import YouTubeVideoMetadata
+
+    primed: list[int] = []
+    monkeypatch.setattr(
+        type(cog.tidal),
+        "prime_track_cache",
+        MagicMock(side_effect=lambda t: primed.append(t.id)),
+    )
+    match_track = SimpleNamespace(
+        id=404, name="Song", full_name="Song", duration=200, audio_quality="LOSSLESS",
+        artist=SimpleNamespace(name="Artist"), artists=[SimpleNamespace(name="Artist")],
+        album=SimpleNamespace(name="Album"), video_quality=None,
+    )
+    monkeypatch.setattr(type(cog.tidal), "is_logged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(type(cog.tidal), "search", AsyncMock(return_value=[match_track]))
+
+    # 1. _youtube_entry
+    entry = await cog._youtube_entry(YouTubeVideoMetadata("abcdefghijk", "Song", "Artist", 200, None), 1)
+    assert entry.primary.kind is SourceKind.TIDAL
+    assert primed == [404]
+
+    # 2. queue_recommendation
+    session = SimpleNamespace(
+        snapshot=lambda: PlaybackSnapshot(None, (), False, 5),
+        enqueue=AsyncMock(return_value=True),
+    )
+    cog.backend = SimpleNamespace(get=AsyncMock(return_value=session), close=AsyncMock())
+    cog._refresh_controller = AsyncMock()
+    interaction = SimpleNamespace(
+        guild=SimpleNamespace(id=1),
+        user=SimpleNamespace(id=9),
+        response=SimpleNamespace(is_done=lambda: True, defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock(return_value=None)),
+    )
+    assert await cog.queue_recommendation(interaction, match_track) == "queued"
+    assert primed == [404, 404]
+
+    # 3. _run_autoplay
+    prev_entry = PlaybackEntry(
+        "prev", SourceReference(SourceKind.TIDAL, "1"), None,
+        {
+            "title": "Prev", "artist": "Other", "album": None, "duration": 180,
+            "quality": "LOSSLESS", "image": None, "share_url": None,
+            "audio_resolution": None, "track_id": 1,
+        },
+        None,
+    )
+    cog._autoplay_cache[1] = True
+    cog._get_recommendations = AsyncMock(return_value=[match_track])
+    await cog._run_autoplay(1, prev_entry, cog._guild_generations[1])
+    assert primed == [404, 404, 404]
+
+
+@pytest.mark.asyncio
+async def test_recommendation_search_uses_rec_cache_and_lastfm_caches_hits_only(cog) -> None:
+    from unittest.mock import MagicMock
+
+    track = SimpleNamespace(id=55, name="Hit", artist=SimpleNamespace(name="Band"))
+    sync_search = MagicMock(return_value={"tracks": [track]})
+    cog.tidal.session = SimpleNamespace(search=sync_search)
+
+    # First rec search populates rec_search without polluting foreground search cache.
+    res1 = await cog._tidal_suggestion_search("Band Hit")
+    res2 = await cog._tidal_suggestion_search("Band Hit")
+    assert res1 == [track] and res2 == [track]
+    assert sync_search.call_count == 1
+    assert "rec_search" in cog.tidal._cache
+    assert "search" not in cog.tidal._cache
+
+    # Foreground hit is reused without hitting tidalapi again.
+    fg_track = SimpleNamespace(id=88, name="FG", artist=SimpleNamespace(name="Band"))
+    cog.tidal._set_cached("search", "fg query:False", [fg_track], 600.0)
+    assert await cog._tidal_suggestion_search("FG Query") == [fg_track]
+    assert sync_search.call_count == 1
+
+    # Last.fm caches successful hits and respects limit, never caching errors.
+    calls = 0
+
+    class _Resp:
+        def __init__(self, fail=False):
+            self._fail = fail
+
+        async def __aenter__(self):
+            if self._fail:
+                raise RuntimeError("boom")
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        async def json(self, content_type=None):
+            return {
+                "similartracks": {
+                    "track": [
+                        {"name": f"Song {i}", "artist": {"name": "Artist"}}
+                        for i in range(5)
+                    ]
+                }
+            }
+
+    fail_next = [False]
+
+    def _get(url, params=None):
+        nonlocal calls
+        calls += 1
+        return _Resp(fail=fail_next[0])
+
+    cog._lastfm_session = SimpleNamespace(closed=False, get=_get)
+    cog._lastfm_key_loaded = True
+    cog._lastfm_api_key = "key"
+
+    first = await cog._lastfm_similar_tracks("Artist", "Song", limit=5)
+    second = await cog._lastfm_similar_tracks("Artist", "Song", limit=2)
+    assert len(first) == 5 and second == first[:2]
+    assert calls == 1
+
+    fail_next[0] = True
+    assert await cog._lastfm_similar_tracks("Other", "Fail", limit=3) == []
+    assert calls == 2
+    fail_next[0] = False
+    assert len(await cog._lastfm_similar_tracks("Other", "Fail", limit=3)) == 3
+    assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_set_cached_purges_expired_entries_behind_live_head_at_cap(cog, monkeypatch) -> None:
+    import importlib
+
+    module = importlib.import_module(cog.tidal.__class__.__module__)
+    monkeypatch.setitem(module._CACHE_CAPS, "search", 10)
+    for i in range(3):
+        cog.tidal._set_cached("search", f"live_{i}", [i], 3600.0)
+    for i in range(7):
+        cog.tidal._set_cached("search", f"short_{i}", [], 0.01)
+    await asyncio.sleep(0.02)
+    cog.tidal._set_cached("search", "new", ["ok"], 600.0)
+    bucket = cog.tidal._cache["search"]
+    now = asyncio.get_running_loop().time()
+    assert all(now <= exp for _, exp in bucket.values())
+    assert all(f"live_{i}" in bucket for i in range(3))
+    assert "new" in bucket

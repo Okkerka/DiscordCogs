@@ -50,6 +50,7 @@ RATELIMIT_MAX_RETRIES = 4
 _CACHE_MISS = object()
 _CACHE_CAPS: Dict[str, int] = {
     "search": 200,
+    "rec_search": 256,
     "track": 500,
     "isrc": 500,
     "album": 100,
@@ -180,7 +181,11 @@ class TidalHandler:
         if key in bucket:
             bucket.move_to_end(key)
         elif len(bucket) >= cap:
-            bucket.popitem(last=False)
+            expired_keys = [k for k, (_, exp) in bucket.items() if now > exp]
+            for expired_key in expired_keys:
+                del bucket[expired_key]
+            while len(bucket) >= cap:
+                bucket.popitem(last=False)
         bucket[key] = (value, now + ttl)
 
     def prime_track_cache(self, track: Any, ttl: float = 3600.0) -> None:
@@ -559,6 +564,7 @@ class TidalHandler:
         *,
         cache: bool = True,
         background: bool = False,
+        cache_category: str = "search",
     ) -> List[Any]:
         api_query = " ".join(str(query or "").split()).strip()
         if not api_query:
@@ -571,16 +577,30 @@ class TidalHandler:
             if not self.session:
                 return []
             return await self._search_uncached(
-                api_query, filter_remixes, cache_key, cache=False, background=background,
+                api_query,
+                filter_remixes,
+                cache_key,
+                cache=False,
+                background=background,
+                cache_category=cache_category,
             )
+        if cache_category != "search":
+            foreground_hit = self._get_cached("search", cache_key)
+            if foreground_hit is not _CACHE_MISS:
+                return foreground_hit
         return await self._cached_lookup(
-            "search",
+            cache_category,
             cache_key,
             lambda: (
                 self._search_uncached(api_query, filter_remixes, cache_key)
-                if not background
+                if not background and cache_category == "search"
                 else self._search_uncached(
-                    api_query, filter_remixes, cache_key, cache=True, background=True,
+                    api_query,
+                    filter_remixes,
+                    cache_key,
+                    cache=True,
+                    background=background,
+                    cache_category=cache_category,
                 )
             ),
             default=[],
@@ -594,6 +614,7 @@ class TidalHandler:
         *,
         cache: bool = True,
         background: bool = False,
+        cache_category: str = "search",
     ) -> List[Any]:
         try:
             def run_search():
@@ -610,7 +631,8 @@ class TidalHandler:
             tracks = self._extract_tracks(result)
             filtered = self._filter_tracks(tracks) if filter_remixes else tracks
             if cache:
-                self._set_cached("search", cache_key, filtered[:20], 600.0 if filtered else 30.0)
+                ttl = 600.0 if filtered else (60.0 if cache_category != "search" else 30.0)
+                self._set_cached(cache_category, cache_key, filtered[:20], ttl)
             return filtered
         except asyncio.TimeoutError:
             log.warning("Tidal catalog search timed out")
@@ -859,29 +881,40 @@ class TidalHandler:
     async def _paginate_items(self, container: Any) -> List[Any]:
         max_items = _tp_attr("MAX_ITEMS", MAX_ITEMS)
         page_limit = _tp_attr("PAGINATION_LIMIT", PAGINATION_LIMIT)
+        raw_total = getattr(container, "num_tracks", None)
+        known_total = (
+            raw_total
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total > 0
+            else None
+        )
+        target_cap = min(max_items, known_total) if known_total is not None else max_items
         all_items: List[Any] = []
-        offset = 0
         _sparse_supported: Optional[bool] = None
-        while len(all_items) < max_items:
-            try:
-                def _fetch(o: int = offset, sparse: Optional[bool] = _sparse_supported) -> _PageResult:
-                    limit = min(page_limit, max_items - o)
-                    if sparse is False:
-                        return _PageResult(
-                            items=list(islice(container.items(limit=limit, offset=o), limit)),
-                            sparse_supported=None,
-                        )
-                    try:
-                        result = list(islice(container.items(limit=limit, offset=o, sparse_album=True), limit))
-                        return _PageResult(items=result, sparse_supported=True)
-                    except TypeError:
-                        return _PageResult(
-                            items=list(islice(container.items(limit=limit, offset=o), limit)),
-                            sparse_supported=False,
-                        )
 
-                page: _PageResult = await self._run_with_backoff(
-                    _fetch, timeout=25.0, semaphore=self.api_semaphore,
+        def _fetch_page(offset: int, limit: int, sparse: Optional[bool]) -> _PageResult:
+            if sparse is False:
+                return _PageResult(
+                    items=list(islice(container.items(limit=limit, offset=offset), limit)),
+                    sparse_supported=None,
+                )
+            try:
+                result = list(
+                    islice(container.items(limit=limit, offset=offset, sparse_album=True), limit)
+                )
+                return _PageResult(items=result, sparse_supported=True)
+            except TypeError:
+                return _PageResult(
+                    items=list(islice(container.items(limit=limit, offset=offset), limit)),
+                    sparse_supported=False,
+                )
+
+        async def _load_page(offset: int) -> _PageResult:
+            limit = min(page_limit, target_cap - offset)
+            try:
+                return await self._run_with_backoff(
+                    lambda o=offset, lim=limit, sp=_sparse_supported: _fetch_page(o, lim, sp),
+                    timeout=25.0,
+                    semaphore=self.api_semaphore,
                 )
             except asyncio.TimeoutError:
                 log.error(f"Pagination timeout at offset {offset}")
@@ -891,8 +924,32 @@ class TidalHandler:
             except Exception as error:
                 log_provider_failure("Tidal", f"pagination at offset {offset}", error)
                 raise
-            if _sparse_supported is None and page.sparse_supported is not None:
-                _sparse_supported = page.sparse_supported
+
+        first_page = await _load_page(0)
+        if _sparse_supported is None and first_page.sparse_supported is not None:
+            _sparse_supported = first_page.sparse_supported
+        if not first_page.items:
+            return []
+        all_items.extend(first_page.items)
+
+        if known_total is not None:
+            offsets = list(range(page_limit, target_cap, page_limit))
+            for start in range(0, len(offsets), 2):
+                batch_offsets = offsets[start:start + 2]
+                pages = await asyncio.gather(*(_load_page(o) for o in batch_offsets))
+                stop = False
+                for page in pages:
+                    if not page.items:
+                        stop = True
+                        break
+                    all_items.extend(page.items)
+                if stop:
+                    break
+            return all_items[:max_items]
+
+        offset = page_limit
+        while len(all_items) < max_items:
+            page = await _load_page(offset)
             if not page.items:
                 break
             all_items.extend(page.items)

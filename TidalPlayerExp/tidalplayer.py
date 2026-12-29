@@ -228,7 +228,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         "_youtube_build_lock",
         "_spotify_login_views", "_spotify_commit_lock", "_pending_spotify_token_info",
         "_admission_generations", "_autoplay_cache", "_guild_settings_cache", "_queue_views",
-        "_lastfm_api_key", "_lastfm_key_loaded",
+        "_lastfm_api_key", "_lastfm_key_loaded", "_lastfm_similar_cache",
         "_ext_executor", "_ext_executor_slots",
         "runtime", "attachment_resolver",
     )
@@ -306,6 +306,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._lastfm_session: aiohttp.ClientSession | None = None
         self._lastfm_api_key: str | None = None
         self._lastfm_key_loaded: bool = False
+        self._lastfm_similar_cache: OrderedDict[Tuple[str, str], Tuple[List[Tuple[str, str]], int, float]] = OrderedDict()
         self._initialized: bool = False
 
     def _native_ffmpeg_path(self) -> str:
@@ -496,6 +497,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._guild_settings_cache.clear()
         self._lastfm_api_key = None
         self._lastfm_key_loaded = False
+        self._lastfm_similar_cache.clear()
         self._cancel_events.clear()
         self._autoplay_tasks.clear()
         self._recommendation_tasks.clear()
@@ -1201,6 +1203,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         elif service_name == "lastfm":
             self._lastfm_api_key = None
             self._lastfm_key_loaded = False
+            self._lastfm_similar_cache.clear()
 
     def _build_meta_sync(self, track: Any) -> TrackMeta:
         full_name = getattr(track, "full_name", None)
@@ -1563,6 +1566,8 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                             ):
                                 match = None
                         if match is not None:
+                            if callable(prime := getattr(self.tidal, "prime_track_cache", None)):
+                                prime(match)
                             tidal_meta = await self._extract_meta(match)
                             return PlaybackEntry(
                                 secrets.token_hex(12), SourceReference(SourceKind.TIDAL, str(match.id)),
@@ -2100,17 +2105,14 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         interrupted = False
         capacity_hit = False
         try:
-            for chunk_start in range(0, total, SEARCH_BATCH_SIZE):
-                if cancel_event.is_set():
-                    interrupted = True
-                    break
-                if await self.backend.get(guild_id) is not player or self._closing:
-                    interrupted = True
-                    break
-                chunk_items = items[chunk_start:chunk_start + SEARCH_BATCH_SIZE]
-                if provider == "Tidal" and all(_is_tidal_track(item) for item in chunk_items):
+            if provider == "Tidal" and all(_is_tidal_track(item) for item in items):
+                prime_fn = getattr(self.tidal, "prime_track_cache", None)
+                for chunk_start in range(0, total, SEARCH_BATCH_SIZE):
+                    if cancel_event.is_set() or await self.backend.get(guild_id) is not player or self._closing:
+                        interrupted = True
+                        break
+                    chunk_items = items[chunk_start:chunk_start + SEARCH_BATCH_SIZE]
                     resolved_chunk = []
-                    prime_fn = getattr(self.tidal, "prime_track_cache", None)
                     for item in chunk_items:
                         if callable(prime_fn):
                             prime_fn(item)
@@ -2119,34 +2121,79 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                         except Exception as error:
                             _log_provider_failure(provider, "batch track resolution", error)
                             resolved_chunk.append(None)
-                else:
-                    tasks = [
-                        self._resolve_and_extract(item, item_processor, filter_remixes, provider)
-                        for item in chunk_items
-                    ]
-                    resolved_chunk = await asyncio.gather(*tasks)
-                chunk_queued, chunk_skipped, chunk_reason = await self._queue_resolved_chunk(
-                    ctx, player, list(resolved_chunk), cancel_event
-                )
-                queued += chunk_queued
-                skipped += chunk_skipped
-                if chunk_reason is not None:
-                    capacity_hit = chunk_reason == "capacity"
-                    interrupted = True
-                    break
-                current_count = min(chunk_start + len(chunk_items), total)
-                if current_count - last_up >= BATCH_UPDATE_INTERVAL or current_count == total:
-                    upd = discord.Embed(
-                        title=Messages.PROGRESS_QUEUEING.format(name=trunc_name, count=total),
-                        description=Messages.SUCCESS_PARTIAL_QUEUE.format(
-                            queued=queued, total=total, skipped=skipped
-                        ),
-                        color=color,
+                    chunk_queued, chunk_skipped, chunk_reason = await self._queue_resolved_chunk(
+                        ctx, player, resolved_chunk, cancel_event
                     )
-                    if thumbnail_url:
-                        upd.set_thumbnail(url=thumbnail_url)
-                    await self._edit_progress_message(pmsg, upd)
-                    last_up = current_count
+                    queued += chunk_queued
+                    skipped += chunk_skipped
+                    if chunk_reason is not None:
+                        capacity_hit = chunk_reason == "capacity"
+                        interrupted = True
+                        break
+                    current_count = min(chunk_start + len(chunk_items), total)
+                    if current_count - last_up >= BATCH_UPDATE_INTERVAL or current_count == total:
+                        upd = discord.Embed(
+                            title=Messages.PROGRESS_QUEUEING.format(name=trunc_name, count=total),
+                            description=Messages.SUCCESS_PARTIAL_QUEUE.format(
+                                queued=queued, total=total, skipped=skipped
+                            ),
+                            color=color,
+                        )
+                        if thumbnail_url:
+                            upd.set_thumbnail(url=thumbnail_url)
+                        await self._edit_progress_message(pmsg, upd)
+                        last_up = current_count
+            else:
+                in_flight: deque[asyncio.Task[Optional[Tuple[Any, TrackMeta]]]] = deque()
+                next_idx = 0
+                processed = 0
+                try:
+                    while next_idx < min(SEARCH_BATCH_SIZE, total):
+                        if cancel_event.is_set() or self._closing:
+                            interrupted = True
+                            break
+                        in_flight.append(asyncio.create_task(
+                            self._resolve_and_extract(items[next_idx], item_processor, filter_remixes, provider)
+                        ))
+                        next_idx += 1
+                    while in_flight and not interrupted:
+                        if cancel_event.is_set() or await self.backend.get(guild_id) is not player or self._closing:
+                            interrupted = True
+                            break
+                        resolved = await in_flight.popleft()
+                        chunk_queued, chunk_skipped, chunk_reason = await self._queue_resolved_chunk(
+                            ctx, player, [resolved], cancel_event
+                        )
+                        queued += chunk_queued
+                        skipped += chunk_skipped
+                        processed += 1
+                        if chunk_reason is not None:
+                            capacity_hit = chunk_reason == "capacity"
+                            interrupted = True
+                            break
+                        if next_idx < total and not cancel_event.is_set() and not self._closing:
+                            in_flight.append(asyncio.create_task(
+                                self._resolve_and_extract(items[next_idx], item_processor, filter_remixes, provider)
+                            ))
+                            next_idx += 1
+                        if processed - last_up >= BATCH_UPDATE_INTERVAL or processed == total:
+                            upd = discord.Embed(
+                                title=Messages.PROGRESS_QUEUEING.format(name=trunc_name, count=total),
+                                description=Messages.SUCCESS_PARTIAL_QUEUE.format(
+                                    queued=queued, total=total, skipped=skipped
+                                ),
+                                color=color,
+                            )
+                            if thumbnail_url:
+                                upd.set_thumbnail(url=thumbnail_url)
+                            await self._edit_progress_message(pmsg, upd)
+                            last_up = processed
+                finally:
+                    if in_flight:
+                        for task in in_flight:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*in_flight, return_exceptions=True)
             if queued:
                 await self._refresh_controller(guild_id, force=True)
         except Exception as error:
@@ -2625,21 +2672,45 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                 and session_current
             )
             async def entries() -> AsyncIterator[PlaybackEntry | BaseException]:
-                for start in range(0, total, SEARCH_BATCH_SIZE):
-                    batch = await asyncio.gather(
-                        *(self._youtube_entry(video, ctx.author.id)
-                          for video in videos[start:start + SEARCH_BATCH_SIZE]),
-                        return_exceptions=True,
-                    )
-                    for entry in batch:
+                in_flight: deque[asyncio.Task[PlaybackEntry]] = deque()
+                next_idx = 0
+                try:
+                    while next_idx < min(SEARCH_BATCH_SIZE, total):
+                        in_flight.append(asyncio.create_task(
+                            self._youtube_entry(videos[next_idx], ctx.author.id)
+                        ))
+                        next_idx += 1
+                    while in_flight:
+                        task = in_flight.popleft()
+                        try:
+                            entry: PlaybackEntry | BaseException = await task
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            entry = exc
                         yield entry
+                        if next_idx < total and not cancel.is_set() and not self._closing:
+                            in_flight.append(asyncio.create_task(
+                                self._youtube_entry(videos[next_idx], ctx.author.id)
+                            ))
+                            next_idx += 1
+                finally:
+                    if in_flight:
+                        for task in in_flight:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*in_flight, return_exceptions=True)
 
-            queued, skipped, capacity_hit, interrupted = await self._admit_collection_entries(
-                ctx, session, entries(),
-                guild_id=guild_id, stop_generation=stop_generation, cancel=cancel,
-                message=message, title="Importing YouTube playlist",
-                color=COLOR_RED, total=total,
-            )
+            entry_stream = entries()
+            try:
+                queued, skipped, capacity_hit, interrupted = await self._admit_collection_entries(
+                    ctx, session, entry_stream,
+                    guild_id=guild_id, stop_generation=stop_generation, cancel=cancel,
+                    message=message, title="Importing YouTube playlist",
+                    color=COLOR_RED, total=total,
+                )
+            finally:
+                await entry_stream.aclose()
             if total == 0 and not no_tracks:
                 # Nothing was yielded, so the stream could not report the stop
                 # or session change that made the empty result unusable.

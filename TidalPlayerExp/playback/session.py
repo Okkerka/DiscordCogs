@@ -144,6 +144,7 @@ class NativePlaybackSession:
         self._retained_tasks: set[asyncio.Task[None]] = set()
         self._prefetched: tuple[str, Any] | None = None
         self._prefetch_task: asyncio.Task[None] | None = None
+        self._prefetch_target_id: str | None = None
 
     @property
     def guild_id(self) -> int:
@@ -228,6 +229,7 @@ class NativePlaybackSession:
                 self._running = True
                 if self._runner is None or self._runner.done():
                     self._runner = asyncio.create_task(self._run())
+            self._sync_prefetch_locked()
             return True
 
     async def remove(self, index: int) -> PlaybackEntry | None:
@@ -239,6 +241,7 @@ class NativePlaybackSession:
             del self._queue[index - 1]
             self._queue_cache = None
             self._release_entry(removed)
+            self._sync_prefetch_locked()
             return removed
 
     def _release_entry(self, entry: PlaybackEntry | None) -> None:
@@ -256,6 +259,7 @@ class NativePlaybackSession:
         async with self._lock:
             count = len(self._queue)
             self._clear_queue()
+            self._sync_prefetch_locked()
             return count
 
     async def move(self, index: int, destination: int) -> bool:
@@ -267,6 +271,7 @@ class NativePlaybackSession:
             del self._queue[index - 1]
             self._queue.insert(destination - 1, moved)
             self._queue_cache = None
+            self._sync_prefetch_locked()
             return True
 
     async def shuffle_queue(self) -> bool:
@@ -278,6 +283,7 @@ class NativePlaybackSession:
             random.shuffle(items)
             self._queue = deque(items)
             self._queue_cache = None
+            self._sync_prefetch_locked()
             return True
 
     async def set_repeat(self, mode: str) -> None:
@@ -286,6 +292,7 @@ class NativePlaybackSession:
             raise ValueError("Repeat must be off, track, or queue")
         async with self._lock:
             self._repeat = mode
+            self._sync_prefetch_locked()
 
     async def resume_queue(self) -> bool:
         """Explicitly retry waiting tracks after the repeated-failure guard halted."""
@@ -387,6 +394,7 @@ class NativePlaybackSession:
                 log.warning("Voice pause failed (%s)", type(error).__name__)
                 return False
             self._paused = paused
+            self._sync_prefetch_locked()
             return True
 
     def _interrupt(self, *, preserve_reference: bool = False) -> asyncio.Task[None] | None:
@@ -408,9 +416,7 @@ class NativePlaybackSession:
         if not preserve_reference:
             self._release_entry(self._current)
             self._release_entry(self._next_entry)
-        if self._prefetch_task is not None and not self._prefetch_task.done():
-            self._prefetch_task.cancel()
-        self._prefetch_task = None
+        self._cancel_prefetch()
         self._prefetched = None
         self._current = None
         self._next_entry = None
@@ -722,23 +728,51 @@ class NativePlaybackSession:
     def _cancel_prefetch(self) -> None:
         task = self._prefetch_task
         self._prefetch_task = None
+        self._prefetch_target_id = None
         if task is not None and not task.done():
             task.cancel()
 
-    def _schedule_prefetch(self, current: PlaybackEntry) -> None:
-        self._cancel_prefetch()
-        if self._closed or not self._queue or self._repeat == "track":
+    def _sync_prefetch_locked(self) -> None:
+        """Keep speculative prefetch aligned with the queue head, repeat, and pause state."""
+        head_id = self._queue[0].entry_id if self._queue else None
+        if self._prefetched is not None and (
+            head_id is None or self._prefetched[0] != head_id or self._repeat == "track"
+        ):
+            self._prefetched = None
+        if (
+            head_id is None
+            or self._repeat == "track"
+            or self._current is None
+            or self._source is None
+            or self._paused
+        ):
+            self._cancel_prefetch()
             return
+        self._schedule_prefetch(self._current)
+
+    def _schedule_prefetch(self, current: PlaybackEntry) -> None:
+        if self._closed or not self._queue or self._repeat == "track":
+            self._cancel_prefetch()
+            return
+        target = self._queue[0]
+        if self._prefetched is not None and self._prefetched[0] == target.entry_id:
+            self._cancel_prefetch()
+            return
+        if (
+            self._prefetch_task is not None
+            and not self._prefetch_task.done()
+            and self._prefetch_target_id == target.entry_id
+        ):
+            return
+        self._cancel_prefetch()
         duration = current.meta["duration"]
         if duration <= 0:
             return
         remaining = float(duration) - self._position()
         if remaining <= 4.0:
             return
-        target = self._queue[0]
-        if self._prefetched is not None and self._prefetched[0] == target.entry_id:
-            return
         delay = max(0.0, remaining - 15.0)
+        self._prefetch_target_id = target.entry_id
         self._prefetch_task = asyncio.create_task(self._prefetch_next(target, delay))
 
     async def _prefetch_next(self, target: PlaybackEntry, delay: float) -> None:
@@ -756,6 +790,10 @@ class NativePlaybackSession:
             raise
         except Exception:  # noqa: BLE001 - speculative prefetch must never disrupt playback
             return
+        finally:
+            if self._prefetch_task is asyncio.current_task():
+                self._prefetch_task = None
+                self._prefetch_target_id = None
 
     async def _prepare(
         self, entry: PlaybackEntry

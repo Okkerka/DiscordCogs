@@ -581,6 +581,8 @@ class ControllerLifecycleMixin:
                 return "failed"
             if await self._is_current_or_queued_track(guild_id, selected_id, signature):
                 return "duplicate"
+            if callable(prime := getattr(self.tidal, "prime_track_cache", None)):
+                prime(tidal_track)
             meta = await self._extract_meta(tidal_track)
             async with self._guild_lock(guild_id):
                 if self._closing or stop_generation != self._stop_generations.get(guild_id, 0):

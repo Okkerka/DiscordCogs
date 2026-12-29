@@ -25,6 +25,8 @@ log = logging.getLogger("red.tidalplayerexp")
 _ORIGINAL_TIDAL_SEARCH = TidalHandler.search
 RECOMMENDATION_SEARCH_CONCURRENCY = 1  # Leave Tidal API capacity for playback requests.
 RECOMMENDATION_CAP = 10
+_LASTFM_CACHE_CAP = 128
+_LASTFM_CACHE_TTL = 3600.0
 
 
 def _tp_attr(name: str, default: Any) -> Any:
@@ -130,6 +132,19 @@ class RecommendationsMixin:
         if not api_key or not artist or not title:
             return []
 
+        cache = getattr(self, "_lastfm_similar_cache", None)
+        cache_key = (normalize_identity_text(artist), normalize_identity_text(title))
+        now = asyncio.get_running_loop().time()
+        if cache is not None and cache_key[0] and cache_key[1]:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                cached_pairs, cached_limit, expires_at = cached
+                if now <= expires_at and cached_limit >= limit:
+                    cache.move_to_end(cache_key)
+                    return list(cached_pairs[:limit])
+                if now > expires_at:
+                    cache.pop(cache_key, None)
+
         params = {
             "method": "track.getsimilar", "artist": artist, "track": title,
             "limit": limit, "autocorrect": 1, "api_key": api_key, "format": "json",
@@ -156,6 +171,16 @@ class RecommendationsMixin:
                     artist_name, track_name = artist_name.strip(), track_name.strip()
                     if artist_name and track_name:
                         pairs.append((artist_name, track_name))
+            if cache is not None and cache_key[0] and cache_key[1]:
+                if cache_key in cache:
+                    cache.move_to_end(cache_key)
+                elif len(cache) >= _LASTFM_CACHE_CAP:
+                    expired_keys = [k for k, (_, _, exp) in cache.items() if now > exp]
+                    for expired_key in expired_keys:
+                        cache.pop(expired_key, None)
+                    while len(cache) >= _LASTFM_CACHE_CAP:
+                        cache.popitem(last=False)
+                cache[cache_key] = (list(pairs), limit, now + _LASTFM_CACHE_TTL)
             return pairs
         except Exception as error:
             _log_provider_failure("Last.fm", "similar-track lookup", error)
@@ -164,7 +189,13 @@ class RecommendationsMixin:
     def _tidal_suggestion_search(self, query: str) -> Any:
         search_fn = self.tidal.search
         if getattr(search_fn, "__func__", None) is _ORIGINAL_TIDAL_SEARCH:
-            return search_fn(query, filter_remixes=False, cache=False, background=True)
+            return search_fn(
+                query,
+                filter_remixes=False,
+                cache=True,
+                background=True,
+                cache_category="rec_search",
+            )
         return search_fn(query, filter_remixes=False)
 
     async def _radio_candidates(self, guild_id: int, meta: TrackMeta) -> List[Any]:
@@ -459,6 +490,8 @@ class RecommendationsMixin:
                 if self._is_recent_autoplay_track(guild_id, track):
                     continue
                 try:
+                    if callable(prime := getattr(self.tidal, "prime_track_cache", None)):
+                        prime(track)
                     meta = await self._extract_meta(track)
                     entry = self._tidal_entry(track, meta, None)
                 except (AttributeError, KeyError, TypeError, ValueError):
