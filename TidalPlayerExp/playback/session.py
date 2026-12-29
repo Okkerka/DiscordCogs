@@ -751,7 +751,7 @@ class NativePlaybackSession:
         self._schedule_prefetch(self._current)
 
     def _schedule_prefetch(self, current: PlaybackEntry) -> None:
-        if self._closed or not self._queue or self._repeat == "track":
+        if self._closed or self._paused or not self._queue or self._repeat == "track":
             self._cancel_prefetch()
             return
         target = self._queue[0]
@@ -784,7 +784,13 @@ class NativePlaybackSession:
             resolved = await asyncio.wait_for(
                 self._resolver.resolve(target.primary), self._resolve_timeout
             )
-            if not self._closed and self._queue and self._queue[0].entry_id == target.entry_id:
+            if (
+                not self._closed
+                and not self._paused
+                and self._repeat != "track"
+                and self._queue
+                and self._queue[0].entry_id == target.entry_id
+            ):
                 self._prefetched = (target.entry_id, resolved)
         except asyncio.CancelledError:
             raise
@@ -921,9 +927,10 @@ class NativePlaybackSession:
                             self._pause_on_start = False
                     if not failed:
                         await self._notify("started", entry, generation)
-                        if self._generation != generation:
-                            return
-                        self._schedule_prefetch(entry)
+                        async with self._lock:
+                            if self._generation != generation or self._closed:
+                                return
+                            self._sync_prefetch_locked()
                         failed = await completion
                         if self._source is audio:
                             self._source = None

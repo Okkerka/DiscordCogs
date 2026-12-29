@@ -26,7 +26,7 @@ except ImportError:
     TidalTrack = None  # type: ignore[assignment]
     TIDAL_MODELS_AVAILABLE = False
 
-from ..domain.identity import normalize_identity_text
+from ..domain.identity import normalize_identity_text, strip_invisible_fillers
 from ..domain.models import PageResult as _PageResult
 from ..domain.normalization import FILTER_REGEX, ensure_aware as _ensure_aware, utc_now as _utc_now
 from .tokens import TokenService, TokenSnapshot
@@ -569,9 +569,10 @@ class TidalHandler:
         api_query = " ".join(str(query or "").split()).strip()
         if not api_query:
             return []
-        normalized_query = normalize_identity_text(api_query)
-        if not normalized_query:
+        visible_query = strip_invisible_fillers(api_query).strip()
+        if not visible_query:
             return []
+        normalized_query = normalize_identity_text(visible_query) or visible_query.casefold()
         cache_key = f"{normalized_query}:{filter_remixes}"
         if not cache:
             if not self.session:
@@ -584,6 +585,8 @@ class TidalHandler:
                 background=background,
                 cache_category=cache_category,
             )
+        if not self.session:
+            return []
         if cache_category != "search":
             foreground_hit = self._get_cached("search", cache_key)
             if foreground_hit is not _CACHE_MISS:
@@ -881,12 +884,16 @@ class TidalHandler:
     async def _paginate_items(self, container: Any) -> List[Any]:
         max_items = _tp_attr("MAX_ITEMS", MAX_ITEMS)
         page_limit = _tp_attr("PAGINATION_LIMIT", PAGINATION_LIMIT)
-        raw_total = getattr(container, "num_tracks", None)
-        known_total = (
-            raw_total
-            if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total > 0
-            else None
-        )
+        raw_tracks = getattr(container, "num_tracks", None)
+        known_total: Optional[int] = None
+        if isinstance(raw_tracks, int) and not isinstance(raw_tracks, bool) and raw_tracks >= 0:
+            raw_videos = getattr(container, "num_videos", None)
+            if raw_videos is None:
+                total_items = raw_tracks
+                known_total = total_items if total_items > 0 else None
+            elif isinstance(raw_videos, int) and not isinstance(raw_videos, bool) and raw_videos >= 0:
+                total_items = raw_tracks + raw_videos
+                known_total = total_items if total_items > 0 else None
         target_cap = min(max_items, known_total) if known_total is not None else max_items
         all_items: List[Any] = []
         _sparse_supported: Optional[bool] = None
@@ -936,7 +943,12 @@ class TidalHandler:
             offsets = list(range(page_limit, target_cap, page_limit))
             for start in range(0, len(offsets), 2):
                 batch_offsets = offsets[start:start + 2]
-                pages = await asyncio.gather(*(_load_page(o) for o in batch_offsets))
+                try:
+                    async with asyncio.TaskGroup() as tg:
+                        tasks = [tg.create_task(_load_page(o)) for o in batch_offsets]
+                    pages = [task.result() for task in tasks]
+                except ExceptionGroup as group:
+                    raise group.exceptions[0] from None
                 stop = False
                 for page in pages:
                     if not page.items:

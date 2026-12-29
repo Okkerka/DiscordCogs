@@ -7,7 +7,7 @@ from typing import Any
 
 import aiohttp
 
-from ..domain.identity import strip_invisible_fillers
+from .youtube_resolver import _safe_display
 
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
 YOUTUBE_OEMBED_URL = "https://www.youtube.com/oembed"
@@ -109,13 +109,18 @@ async def fetch_youtube_oembed(
         raw_title = data.get("title")
         if not isinstance(raw_title, str) or not raw_title.strip():
             return None
-        title = strip_invisible_fillers(raw_title).strip() or "YouTube video"
+        try:
+            title = _safe_display(raw_title, 200)
+        except ValueError:
+            title = "YouTube video"
         raw_author = data.get("author_name")
-        author = (
-            strip_invisible_fillers(raw_author).strip() or None
-            if isinstance(raw_author, str) and raw_author.strip()
-            else None
-        )
+        if isinstance(raw_author, str) and raw_author.strip():
+            try:
+                author: str | None = _safe_display(raw_author, 100)
+            except ValueError:
+                author = None
+        else:
+            author = None
         thumb = data.get("thumbnail_url")
         return (
             title,

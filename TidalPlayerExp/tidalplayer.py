@@ -38,6 +38,7 @@ from .domain.matching import select_best_tidal_track, select_confident_youtube_t
 from .domain.identity import normalize_identity_text, recording_signature, strip_invisible_fillers
 from .domain.normalization import (
     FILTER_REGEX, ISRC_PATTERN,
+    YOUTUBE_MIX_TITLE_RE as _YOUTUBE_MIX_TITLE_RE,
     YOUTUBE_SKIP_TITLES, ensure_aware as _ensure_aware,
     format_duration, make_tidal_url, utc_now as _utc_now,
 )
@@ -66,7 +67,7 @@ from .providers.public_audio import PublicAudioResolver
 from .providers.attachments import AttachmentResolver
 from .providers.search import search_provider
 from .providers.youtube_api import YouTubeDataClient, fetch_youtube_oembed
-from .providers.youtube_resolver import YouTubeResolver, YouTubeVideoMetadata, _deno_path, parse_youtube_api_duration
+from .providers.youtube_resolver import YouTubeResolver, YouTubeVideoMetadata, _deno_path, _safe_display, parse_youtube_api_duration
 from .providers.tidal_handler import (
     API_SEMAPHORE_LIMIT,
     DEVICE_LOGIN_POLL_INTERVAL,
@@ -171,10 +172,6 @@ SPOTIFY_REDIRECT_URI = "http://127.0.0.1:2402/callback"
 SPOTIFY_OAUTH_SCOPE = "playlist-read-private playlist-read-collaborative"
 YOUTUBE_MATCH_TIMEOUT = 8.0
 YOUTUBE_TIDAL_MATCH_MAX_DURATION = 900
-_YOUTUBE_MIX_TITLE_RE = re.compile(
-    r"\b(?:\d+\s*(?:hour|hr)s?|full\s+album|megamix|non[- ]?stop|dj\s+set|compilation|playlist|mixtape|continuous\s+mix|music\s+mix|songs?\s+mix|mix\s+(?:vol|pt|part|#|\d+))\b",
-    re.IGNORECASE,
-)
 PROVIDER_RETRY_COOLDOWN = 60.0  # Lazy re-init backoff after a failed provider build.
 
 
@@ -1478,14 +1475,22 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         if not isinstance(snippet, dict) or not isinstance(snippet.get("title"), str):
             raise ValueError("Invalid video metadata")
         raw_title = snippet["title"].strip()
-        if not raw_title or raw_title.casefold() in YOUTUBE_SKIP_TITLES:
+        if not raw_title:
             raise ValueError("Unavailable video")
-        title = strip_invisible_fillers(raw_title).strip() or "YouTube video"
+        try:
+            title = _safe_display(raw_title, 200)
+        except ValueError:
+            title = "YouTube video"
+        if title.casefold() in YOUTUBE_SKIP_TITLES:
+            raise ValueError("Unavailable video")
         channel = snippet.get("videoOwnerChannelTitle") or snippet.get("channelTitle")
         if channel is not None and not isinstance(channel, str):
             raise ValueError("Invalid video metadata")
         if channel is not None:
-            channel = strip_invisible_fillers(channel).strip() or None
+            try:
+                channel = _safe_display(channel, 100)
+            except ValueError:
+                channel = None
         thumbnail = None
         thumbnails = snippet.get("thumbnails")
         if isinstance(thumbnails, dict):
@@ -2160,7 +2165,8 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                         if cancel_event.is_set() or await self.backend.get(guild_id) is not player or self._closing:
                             interrupted = True
                             break
-                        resolved = await in_flight.popleft()
+                        resolved = await in_flight[0]
+                        in_flight.popleft()
                         chunk_queued, chunk_skipped, chunk_reason = await self._queue_resolved_chunk(
                             ctx, player, [resolved], cancel_event
                         )
@@ -2676,18 +2682,25 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                 next_idx = 0
                 try:
                     while next_idx < min(SEARCH_BATCH_SIZE, total):
+                        if (
+                            cancel.is_set()
+                            or self._closing
+                            or stop_generation != self._stop_generations[guild_id]
+                        ):
+                            return
                         in_flight.append(asyncio.create_task(
                             self._youtube_entry(videos[next_idx], ctx.author.id)
                         ))
                         next_idx += 1
                     while in_flight:
-                        task = in_flight.popleft()
+                        task = in_flight[0]
                         try:
                             entry: PlaybackEntry | BaseException = await task
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
                             entry = exc
+                        in_flight.popleft()
                         yield entry
                         if next_idx < total and not cancel.is_set() and not self._closing:
                             in_flight.append(asyncio.create_task(

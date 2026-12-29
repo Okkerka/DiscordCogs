@@ -12,6 +12,7 @@ from ..domain.candidates import NormalizedCandidate
 from ..domain.identity import normalize_identity_text, recording_signature
 from ..domain.matching import select_best_tidal_track
 from ..domain.models import TrackMeta
+from ..domain.normalization import YOUTUBE_MIX_TITLE_RE
 from ..providers.tidal_handler import (
     TidalHandler,
     await_detached as _await_detached,
@@ -156,8 +157,12 @@ class RecommendationsMixin:
             async with session.get("https://ws.audioscrobbler.com/2.0/", params=params) as response:
                 response.raise_for_status()
                 payload = await response.json(content_type=None)
-            similar = payload.get("similartracks") if isinstance(payload, dict) else None
-            entries = similar.get("track", []) if isinstance(similar, dict) else []
+            if not isinstance(payload, dict) or "error" in payload:
+                return []
+            similar = payload.get("similartracks")
+            if not isinstance(similar, dict):
+                return []
+            entries = similar.get("track", [])
             if isinstance(entries, dict):
                 entries = [entries]
             if not isinstance(entries, list):
@@ -171,7 +176,11 @@ class RecommendationsMixin:
                     artist_name, track_name = artist_name.strip(), track_name.strip()
                     if artist_name and track_name:
                         pairs.append((artist_name, track_name))
-            if cache is not None and cache_key[0] and cache_key[1]:
+            now = asyncio.get_running_loop().time()
+            if cache is not None and not self._closing and cache_key[0] and cache_key[1]:
+                existing = cache.get(cache_key)
+                if existing is not None and now <= existing[2] and existing[1] > limit:
+                    return pairs
                 if cache_key in cache:
                     cache.move_to_end(cache_key)
                 elif len(cache) >= _LASTFM_CACHE_CAP:
@@ -180,7 +189,8 @@ class RecommendationsMixin:
                         cache.pop(expired_key, None)
                     while len(cache) >= _LASTFM_CACHE_CAP:
                         cache.popitem(last=False)
-                cache[cache_key] = (list(pairs), limit, now + _LASTFM_CACHE_TTL)
+                ttl = _LASTFM_CACHE_TTL if pairs else 60.0
+                cache[cache_key] = (list(pairs), limit, now + ttl)
             return pairs
         except Exception as error:
             _log_provider_failure("Last.fm", "similar-track lookup", error)
@@ -305,13 +315,12 @@ class RecommendationsMixin:
         if values.get("source") == "Uploaded file":
             return ""
         duration = values.get("duration")
-        if (
-            values.get("source") == "YouTube"
-            and isinstance(duration, int)
-            and not isinstance(duration, bool)
-            and duration > 900
-        ):
-            return ""
+        if str(values.get("source") or "").casefold() == "youtube":
+            max_dur = int(_tp_attr("YOUTUBE_TIDAL_MATCH_MAX_DURATION", 900))
+            if isinstance(duration, int) and not isinstance(duration, bool) and duration > max_dur:
+                return ""
+            if YOUTUBE_MIX_TITLE_RE.search(str(values.get("title") or "")):
+                return ""
         track_id = str(values.get("track_id") or "")
         if track_id:
             return f"id:{track_id}"

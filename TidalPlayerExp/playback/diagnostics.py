@@ -93,7 +93,7 @@ def _local_probe(
     davey_ver = _version("davey")
     dave_line = (
         f"DAVE: {davey_ver} (incompatible with discord.py {discord_ver}; install davey>=0.1.0,<0.2 and restart Red)"
-        if dave_ready and _is_davey_02_incompatible(davey_ver, discord_ver)
+        if _is_davey_02_incompatible(davey_ver, discord_ver)
         else f"DAVE: {_voice_status(davey_ver, dave_ready)}"
     )
     lines = [

@@ -25,6 +25,10 @@ FILTER_REGEX: Final = re.compile(
 YOUTUBE_SKIP_TITLES: Final = frozenset(
     {"[deleted video]", "deleted video", "private video", "[private video]"}
 )
+YOUTUBE_MIX_TITLE_RE: Final = re.compile(
+    r"\b(?:\d+\s*(?:hour|hr)s?|full\s+album|megamix|non[- ]?stop|dj\s+set|compilation|playlist|mixtape|continuous\s+mix|music\s+mix|songs?\s+mix|mix\s+(?:vol|pt|part|#|\d+))\b",
+    re.IGNORECASE,
+)
 
 ISRC_PATTERN: Final = re.compile(r"^isrc:([A-Z]{2}[A-Z0-9]{3}\d{7})$", re.IGNORECASE)
 

@@ -9,7 +9,7 @@ is unchanged; this cog has its own configuration and TIDAL login.
 - Red 3.5.24 or newer on Python 3.11 or newer. Red owns its `discord.py` version;
   do not install a separate Discord library for this cog.
 - The cog requirements from `info.json`, including PyNaCl, davey (Discord DAVE,
-  pinned to `davey>=0.1.0,<0.2` for compatibility with Red's `discord.py 2.7.x` —
+  pinned to `davey>=0.1.0,<0.2` for compatibility with Red's `discord.py 2.7.0–2.7.1` —
   `davey 0.2.x` breaks DAVE E2EE and causes silent audio; `setup doctor` flags
   incompatible versions), imageio-ffmpeg, yt-dlp with EJS, and Deno. Downloader
   installs these. Load or reload the cog after installation; it recovers voice
@@ -161,7 +161,10 @@ is not a guarantee that every site or individual track currently works.
   YouTube videos longer than 15 minutes (`> 900s`), explicit mix/compilation
   titles (such as `1 hour`, `full album`, `music mix`, or `DJ set`), and titles
   consisting only of invisible/filler characters skip TIDAL matching and
-  recommendations to play directly from YouTube. Uncertain matches stay on
+  recommendations to play directly from YouTube. Duration-based matching and
+  skip guards apply when metadata includes duration (YouTube Data API or
+  `yt-dlp`); keyless `oEmbed` and flat playlist metadata omit duration until
+  audio resolution. Uncertain matches stay on
   YouTube. Use `[p]yplay` to force that outcome deliberately: it searches
   YouTube (or takes one YouTube video link) and never tries the TIDAL catalog.
 - TIDAL media links accept `/browse/`, a trailing `/u` share suffix, and ordinary
@@ -297,7 +300,7 @@ objects are primed into the cache on direct queueing, YouTube matches,
 recommendations, and autoplay; background recommendation searches and Last.fm
 lookups use separate bounded TTL caches isolated from foreground searches; full
 cache buckets purge expired entries before evicting live ones; TIDAL pagination
-bounds fetches with `num_tracks` and uses 2-way concurrent page loads when the
+bounds fetches with known item counts (`num_tracks`/`num_videos`) and uses 2-way concurrent page loads when the
 total count is known; and external bulk imports resolve through ordered sliding
 windows (up to 8 in-flight), cancelling remaining tasks on stop or a full queue.
 No songs are downloaded or cached to disk: yt-dlp runs with downloads and caching

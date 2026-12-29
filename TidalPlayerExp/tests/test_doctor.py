@@ -166,3 +166,11 @@ async def test_doctor_warns_on_davey_02_with_discord_py_271(doctor, monkeypatch)
         bot, backend, factory, tidal_authenticated=True, guild=guild,
     )
     assert "DAVE: 0.1.7 (ready)" in report_ok
+
+    # Incompatibility warning is emitted even if dave_ready is False.
+    versions["davey"] = "0.2.1"
+    monkeypatch.setattr(doctor, "_voice_runtime", lambda: (True, False))
+    report_unready = await doctor.collect_diagnostics(
+        bot, backend, factory, tidal_authenticated=True, guild=guild,
+    )
+    assert "DAVE: 0.2.1 (incompatible with discord.py 2.7.1; install davey>=0.1.0,<0.2 and restart Red)" in report_unready

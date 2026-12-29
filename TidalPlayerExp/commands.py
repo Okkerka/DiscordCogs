@@ -247,7 +247,7 @@ class PlaybackCommands:
     @commands.hybrid_group(name="remove", fallback="track", invoke_without_command=True)
     @commands.guild_only()
     @app_commands.describe(index="Queue position to remove (1 is the next waiting song)")
-    async def remove_command(self, ctx: commands.Context, index: app_commands.Range[int, 1]) -> None:
+    async def remove_command(self, ctx: commands.Context, index: commands.Range[int, 1]) -> None:
         """Remove a waiting track by position. 1 is the next song, not the current one."""
         session = await self._control_session(ctx)
         if session is None:
@@ -292,7 +292,7 @@ class PlaybackCommands:
     @commands.hybrid_command(name="volume")
     @commands.guild_only()
     @app_commands.describe(percent="Volume percentage from 0 (muted) to 150")
-    async def volume_command(self, ctx: commands.Context, percent: app_commands.Range[int, 0, 150] | None = None) -> None:
+    async def volume_command(self, ctx: commands.Context, percent: commands.Range[int, 0, 150] = None) -> None:  # type: ignore[assignment]
         """Show or set server volume, from 0 (muted) to 150 percent."""
         if percent is None:
             await self._defer(ctx)
@@ -364,7 +364,7 @@ class PlaybackCommands:
     @commands.hybrid_command(name="move")
     @commands.guild_only()
     @app_commands.describe(index="Current queue position (1 is next)", destination="New queue position (1 is next)")
-    async def move_command(self, ctx: commands.Context, index: app_commands.Range[int, 1], destination: app_commands.Range[int, 1]) -> None:
+    async def move_command(self, ctx: commands.Context, index: commands.Range[int, 1], destination: commands.Range[int, 1]) -> None:
         """Move a queued song between one-based positions; e.g. move 5 1."""
         session = await self._control_session(ctx)
         if session is not None:

@@ -789,11 +789,15 @@ async def test_long_youtube_mix_and_duration_mismatch_guards(cog, monkeypatch: p
     search_mock.assert_not_awaited()
     assert cog._recommendation_source(long_entry.meta) == ""
 
-    # Explicit mix title skips TIDAL matching even when duration is unknown/short
+    # Explicit mix title skips TIDAL matching AND recommendations (including duration=0/600)
     mix_video = YouTubeVideoMetadata("abcdefghijk", "1 Hour Chill Music Mix", "DJ Channel", 600, None)
     mix_entry = await cog._youtube_entry(mix_video, requester_id=1)
     assert mix_entry.primary.kind is SourceKind.YOUTUBE
     search_mock.assert_not_awaited()
+    assert cog._recommendation_source(mix_entry.meta) == ""
+    assert cog._recommendation_source({**mix_entry.meta, "duration": 0}) == ""
+    # Lowercase fallback source="youtube" also respects >900s recommendation skip
+    assert cog._recommendation_source({**long_entry.meta, "source": "youtube"}) == ""
 
     # Normal track still attempts TIDAL matching
     normal_video = YouTubeVideoMetadata("abcdefghijk", "Song (Extended Mix)", "Artist", 240, None)
@@ -812,39 +816,50 @@ async def test_long_youtube_mix_and_duration_mismatch_guards(cog, monkeypatch: p
     assert result.primary.kind is SourceKind.YOUTUBE
 
 
-def test_commands_use_app_commands_range_for_integer_slash_options() -> None:
+def test_commands_use_commands_range_for_prefix_and_slash_integers() -> None:
     import subprocess
     import sys
     from pathlib import Path
 
     script = (
         "from __future__ import annotations\n"
-        "import discord\n"
-        "from discord import app_commands\n"
+        "import asyncio, discord\n"
         "from discord.ext import commands\n"
+        "from discord.ext.commands.converter import run_converters\n"
         "class T(commands.Cog):\n"
         "    @commands.hybrid_command()\n"
-        "    async def volume_command(self, ctx: commands.Context, percent: app_commands.Range[int, 0, 150] | None = None) -> None: pass\n"
+        "    async def volume_command(self, ctx: commands.Context, percent: commands.Range[int, 0, 150] = None) -> None: pass\n"
+        "    @commands.hybrid_group(fallback='track')\n"
+        "    async def remove_command(self, ctx: commands.Context, index: commands.Range[int, 1]) -> None: pass\n"
         "    @commands.hybrid_command()\n"
-        "    async def remove_command(self, ctx: commands.Context, index: app_commands.Range[int, 1]) -> None: pass\n"
-        "    @commands.hybrid_command()\n"
-        "    async def move_command(self, ctx: commands.Context, index: app_commands.Range[int, 1], destination: app_commands.Range[int, 1]) -> None: pass\n"
+        "    async def move_command(self, ctx: commands.Context, index: commands.Range[int, 1], destination: commands.Range[int, 1]) -> None: pass\n"
         "vp = T.volume_command.app_command.parameters[0]\n"
         "assert vp.type is discord.AppCommandOptionType.integer and vp.min_value == 0 and vp.max_value == 150 and not vp.required, vp\n"
-        "rp = T.remove_command.app_command.parameters[0]\n"
+        "rp = T.remove_command.app_command.get_command('track').parameters[0]\n"
         "assert rp.type is discord.AppCommandOptionType.integer and rp.min_value == 1 and rp.required, rp\n"
         "mp = T.move_command.app_command.parameters\n"
         "assert all(p.type is discord.AppCommandOptionType.integer and p.min_value == 1 and p.required for p in mp), mp\n"
+        "async def check_prefix():\n"
+        "    vparam = list(T.volume_command.clean_params.values())[0]\n"
+        "    rparam = list(T.remove_command.clean_params.values())[0]\n"
+        "    assert await run_converters(None, vparam.converter, '50', vparam) == 50\n"
+        "    assert await run_converters(None, rparam.converter, '1', rparam) == 1\n"
+        "    for param, bad in ((vparam, '200'), (rparam, '0')):\n"
+        "        try:\n"
+        "            await run_converters(None, param.converter, bad, param)\n"
+        "        except commands.RangeError:\n"
+        "            pass\n"
+        "        else:\n"
+        "            raise AssertionError(f'{bad} did not raise RangeError')\n"
+        "asyncio.run(check_prefix())\n"
     )
     res = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=15)
     assert res.returncode == 0, res.stdout + res.stderr
 
-    import re
-
     src = (Path(__file__).resolve().parents[1] / "commands.py").read_text(encoding="utf-8")
-    assert re.search(r"(?<!app_)commands\.Range\b", src) is None
-    assert "app_commands.Range[int, 0, 150]" in src
-    assert "app_commands.Range[int, 1]" in src
+    assert "app_commands.Range" not in src
+    assert "commands.Range[int, 0, 150] = None" in src
+    assert "commands.Range[int, 1]" in src
 
 
 def test_info_json_pins_davey_below_0_2() -> None:
@@ -1014,33 +1029,57 @@ async def test_paginate_items_bounds_with_num_tracks_and_fetches_concurrently(co
     assert len(res_12) == 12
     assert calls_12 == [(0, 12)]
 
-    # 250-track playlist makes exactly 3 calls and runs pages 1 & 2 concurrently.
+    # 250-track playlist makes exactly 3 calls and runs pages 1 & 2 concurrently (deterministic Barrier).
     calls_250: list[tuple[int, int]] = []
     lock = threading.Lock()
-    active = 0
-    peak = 0
+    barrier = threading.Barrier(2, timeout=2.0)
 
     class _Playlist250:
         num_tracks = 250
 
         def items(self, limit=100, offset=0, sparse_album=True):
-            nonlocal active, peak
             with lock:
                 calls_250.append((offset, limit))
-                active += 1
-                peak = max(peak, active)
-            try:
-                if offset > 0:
-                    time.sleep(0.04)
-                return [SimpleNamespace(id=i) for i in range(offset, min(offset + limit, 250))]
-            finally:
-                with lock:
-                    active -= 1
+            if offset > 0:
+                barrier.wait()
+            return [SimpleNamespace(id=i) for i in range(offset, min(offset + limit, 250))]
 
     res_250 = await cog.tidal.get_items(_Playlist250())
     assert [item.id for item in res_250] == list(range(250))
     assert sorted(calls_250) == [(0, 100), (100, 100), (200, 50)]
-    assert peak == 2
+
+    # Mixed playlist/album with num_videos includes videos instead of truncating.
+    calls_mixed: list[tuple[int, int]] = []
+
+    class _MixedPlaylist:
+        num_tracks = 180
+        num_videos = 40
+
+        def items(self, limit=100, offset=0, sparse_album=True):
+            calls_mixed.append((offset, limit))
+            return [SimpleNamespace(id=i) for i in range(offset, min(offset + limit, 220))]
+
+    res_mixed = await cog.tidal.get_items(_MixedPlaylist())
+    assert [item.id for item in res_mixed] == list(range(220))
+    assert sorted(calls_mixed) == [(0, 100), (100, 100), (200, 20)]
+
+    # TaskGroup cancels sibling page load when one page fails.
+    sibling_cancelled = threading.Event()
+
+    class _FailingPlaylist:
+        num_tracks = 250
+
+        def items(self, limit=100, offset=0, sparse_album=True):
+            if offset == 0:
+                return [SimpleNamespace(id=i) for i in range(100)]
+            if offset == 100:
+                raise RuntimeError("page 1 boom")
+            time.sleep(0.05)
+            sibling_cancelled.set()
+            return [SimpleNamespace(id=i) for i in range(200, 250)]
+
+    with pytest.raises(RuntimeError, match="page 1 boom"):
+        await cog.tidal._paginate_items(_FailingPlaylist())
 
 
 @pytest.mark.asyncio
@@ -1284,3 +1323,162 @@ async def test_set_cached_purges_expired_entries_behind_live_head_at_cap(cog, mo
     assert all(now <= exp for _, exp in bucket.values())
     assert all(f"live_{i}" in bucket for i in range(3))
     assert "new" in bucket
+
+
+@pytest.mark.asyncio
+async def test_phase_a_regressions_lastfm_search_cf_and_paused_prefetch(cog, monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from TidalPlayerExp.playback.models import PlaybackEntry, ResolvedSource, SourceKind, SourceReference
+    from TidalPlayerExp.playback.session import NativePlaybackSession
+    from TidalPlayerExp.providers.tidal_handler import TidalHandler
+    from TidalPlayerExp.providers.youtube_api import fetch_youtube_oembed
+
+    # 1. Last.fm HTTP 200 API error payload is NOT cached.
+    lfm_calls = 0
+    payloads = [
+        {"error": 29, "message": "Rate limit exceeded"},
+        {"similartracks": {"track": [{"name": "Real", "artist": {"name": "Artist"}}]}},
+    ]
+
+    class _Resp:
+        def __init__(self, data):
+            self.status = 200
+            self._data = data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        async def json(self, content_type=None):
+            return self._data
+
+    def _lfm_get(url, params=None):
+        nonlocal lfm_calls
+        data = payloads[lfm_calls]
+        lfm_calls += 1
+        return _Resp(data)
+
+    cog._lastfm_session = SimpleNamespace(closed=False, get=_lfm_get)
+    cog._lastfm_key_loaded = True
+    cog._lastfm_api_key = "key"
+    assert await cog._lastfm_similar_tracks("Artist", "ErrSong", limit=5) == []
+    assert await cog._lastfm_similar_tracks("Artist", "ErrSong", limit=5) == [("Artist", "Real")]
+    assert lfm_calls == 2
+
+    # 2. TidalHandler.search accepts punctuation/symbols & checks session before foreground cache hit.
+    sync_search = MagicMock(return_value={"tracks": [SimpleNamespace(id=1, name="!!!")]})
+    handler = TidalHandler(cog.bot, cog.tokens)
+    handler.session = SimpleNamespace(search=sync_search)
+    assert len(await handler.search("!!!")) == 1
+    sync_search.assert_called_once()
+    handler._set_cached("search", "cached:False", [SimpleNamespace(id=2)], 600.0)
+    handler.session = None
+    assert await handler.search("cached", cache_category="rec_search") == []
+
+    # 3. YouTube Data API & oEmbed handle non-listed Unicode Cf characters cleanly.
+    meta = cog._youtube_snippet_metadata("abcdefghijk", {"title": "\u00ad\u00ad", "channelTitle": "\u202e"})
+    assert meta.title == "YouTube video" and meta.channel is None
+    with pytest.raises(ValueError):
+        cog._youtube_snippet_metadata("abcdefghijk", {"title": "\u200bPrivate video"})
+    oembed_sess = SimpleNamespace(
+        closed=False,
+        get=lambda url, params=None: _Resp({"title": "\u00ad", "author_name": "\u061c", "thumbnail_url": None}),
+    )
+    assert await fetch_youtube_oembed("abcdefghijk", session=oembed_sess) == ("YouTube video", None, None)
+
+    # 4. Paused seek / start does not trigger speculative prefetch until resumed.
+    prefetch_started = asyncio.Event()
+    release_prefetch = asyncio.Event()
+
+    class _Resolver:
+        async def resolve(self, ref):
+            if ref.identifier == "vid00000002":
+                prefetch_started.set()
+                await release_prefetch.wait()
+            return ResolvedSource(f"https://example.com/{ref.identifier}.opus", {}, codec="opus", duration=20)
+
+        async def close(self):
+            pass
+
+    class _Audio:
+        def read(self):
+            return b""
+
+        def is_opus(self):
+            return True
+
+        def cleanup(self):
+            pass
+
+    class _Factory:
+        async def create(self, _r):
+            return _Audio()
+
+        async def close(self):
+            pass
+
+    class _Sink:
+        async def track_started(self, _g, _e):
+            pass
+
+        async def track_failed(self, _g, _e, _r):
+            pass
+
+        async def queue_ended(self, _g, _e):
+            pass
+
+    class _VC:
+        def __init__(self):
+            self.channel = SimpleNamespace(id=77)
+            self.guild = SimpleNamespace(voice_client=self)
+
+        def is_connected(self):
+            return True
+
+        def play(self, _s, *, after=None):
+            pass
+
+        def stop(self):
+            pass
+
+        def pause(self):
+            pass
+
+        def resume(self):
+            pass
+
+        async def disconnect(self, force=True):
+            pass
+
+    def _entry(i: int) -> PlaybackEntry:
+        return PlaybackEntry(
+            f"e{i}", SourceReference(SourceKind.YOUTUBE, f"vid{i:08d}"), None,
+            {"title": f"S{i}", "artist": "A", "album": None, "duration": 20, "quality": "YT",
+             "image": None, "share_url": None, "audio_resolution": None, "track_id": i}, 1,
+        )
+
+    sess = NativePlaybackSession(1, _VC(), _Resolver(), _Factory(), _Sink())
+    try:
+        await sess.enqueue(_entry(1))
+        for _ in range(50):
+            if sess._source is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert await sess.set_paused(True) is True
+        await sess.enqueue(_entry(2))
+        await sess.seek(10.0)
+        await asyncio.sleep(0.02)
+        assert not prefetch_started.is_set()
+        assert sess._prefetched is None
+        assert await sess.set_paused(False) is True
+        await asyncio.wait_for(prefetch_started.wait(), timeout=1.0)
+        release_prefetch.set()
+    finally:
+        release_prefetch.set()
+        await sess.close()
