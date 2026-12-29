@@ -4,26 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-import unicodedata
 from collections.abc import Mapping
 from typing import Literal
 
 from ..domain.models import TrackMeta
+from ..domain.normalization import validate_search_query
 from ..playback.errors import PlaybackUnavailable, SourceResolutionError
 from ..playback.models import SourceKind, SourceReference
 from .public_audio import PublicAudioResolver
 from .youtube_resolver import (
+    YOUTUBE_METADATA_TEMPLATE,
     YouTubeResolver,
     metadata_from_mapping,
 )
 
 _SEARCH_DEADLINE = 30.0
 _SEARCH_OUTPUT_LIMIT = 16 * 1024
-_YOUTUBE_TEMPLATE = (
-    '{"id":%(id)j,"title":%(title)j,"uploader":%(uploader)j,"channel":%(channel)j,'
-    '"duration":%(duration)j,"thumbnail":%(thumbnail)j,"availability":%(availability)j,'
-    '"has_drm":%(has_drm)j}'
-)
+_YOUTUBE_TEMPLATE = YOUTUBE_METADATA_TEMPLATE
 _SOUNDCLOUD_TEMPLATE = (
     '{"webpage_url":%(webpage_url)j,"url":%(url)j,"title":%(title)j,"artist":%(artist)j,'
     '"uploader":%(uploader)j,"duration":%(duration)j,"thumbnail":%(thumbnail)j,'
@@ -32,12 +29,7 @@ _SOUNDCLOUD_TEMPLATE = (
 
 
 def _validated_query(query: object) -> str:
-    if not isinstance(query, str):
-        raise TypeError
-    query = query.strip()
-    if not query or len(query) > 300 or any(unicodedata.category(char) == "Cc" for char in query):
-        raise ValueError
-    return query
+    return validate_search_query(query, max_length=300)
 
 
 async def _search_args(worker: YouTubeResolver, query: str, platform: Literal["youtube", "soundcloud"]) -> list[str]:
@@ -88,18 +80,7 @@ def _youtube_result(payload: object) -> tuple[SourceReference, TrackMeta]:
     _public_youtube(payload)
     metadata = metadata_from_mapping(payload)
     reference = SourceReference(SourceKind.YOUTUBE, metadata.video_id)
-    return reference, {
-        "title": metadata.title,
-        "artist": metadata.channel or "YouTube",
-        "album": None,
-        "duration": metadata.duration or 0,
-        "quality": "YouTube audio",
-        "image": metadata.thumbnail,
-        "share_url": f"https://www.youtube.com/watch?v={metadata.video_id}",
-        "audio_resolution": None,
-        "track_id": None,
-        "source": "YouTube",
-    }
+    return reference, metadata.to_track_meta()
 
 
 def _soundcloud_result(payload: object) -> tuple[SourceReference, TrackMeta]:

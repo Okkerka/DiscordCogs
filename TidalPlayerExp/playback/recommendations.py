@@ -396,7 +396,7 @@ class RecommendationsMixin:
         source = self._recommendation_source(meta)
         if not source or self._recommendations_cached(guild_id, meta):
             return
-        if not _tp_attr("TIDALAPI_AVAILABLE", True) or getattr(self.tidal, "_login_cache", None) is False:
+        if not _tp_attr("TIDALAPI_AVAILABLE", True) or getattr(self.tidal, "cached_login_state", None) is False:
             return
 
         expected_name = f"tidalplayer-controller-recommendations-{guild_id}-{source}"

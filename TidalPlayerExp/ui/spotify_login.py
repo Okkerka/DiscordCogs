@@ -92,12 +92,7 @@ class SpotifyLoginView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        pending = self.cog._spotify_login_states.get(self.owner_id)
-        if (
-            self.cog._spotify_login_views.get(self.owner_id) is not self
-            or pending is None
-            or pending[0] != self.state
-        ):
+        if not self.cog._is_spotify_login_active(self.owner_id, self, self.state):
             await safe_send_response(
                 interaction,
                 "This Spotify login has expired. Start a new one.",
@@ -112,11 +107,7 @@ class SpotifyLoginView(discord.ui.View):
             pass
 
     async def on_timeout(self) -> None:
-        if self.cog._spotify_login_views.get(self.owner_id) is self:
-            self.cog._spotify_login_views.pop(self.owner_id, None)
-            pending = self.cog._spotify_login_states.get(self.owner_id)
-            if pending is not None and pending[0] == self.state:
-                self.cog._spotify_login_states.pop(self.owner_id, None)
+        self.cog._expire_spotify_login(self.owner_id, self, self.state)
         for child in self.children:
             if isinstance(discord.ui.Button, type) and isinstance(child, discord.ui.Button):
                 child.disabled = True

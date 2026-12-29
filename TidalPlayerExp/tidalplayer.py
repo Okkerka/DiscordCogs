@@ -41,6 +41,7 @@ from .domain.normalization import (
     YOUTUBE_MIX_TITLE_RE as _YOUTUBE_MIX_TITLE_RE,
     YOUTUBE_SKIP_TITLES, ensure_aware as _ensure_aware,
     format_duration, make_tidal_url, utc_now as _utc_now,
+    validate_search_query,
 )
 from .ui.embeds import (
     COLOR_BLUE, COLOR_GREEN, COLOR_PURPLE, COLOR_RED, COLOR_TEAL, Messages,
@@ -53,6 +54,7 @@ from .ui.interactions import safe_defer, safe_followup, safe_send_response
 from .ui.display import clamp_text, escape_display, safe_display_url
 from .ui.spotify_login import SPOTIFY_LOGIN_TTL, SpotifyCallbackModal, SpotifyLoginError, SpotifyLoginView
 from .ui.track_select import TrackSelectView
+from .playback._tasks import retain_task
 from .playback.errors import PlaybackUnavailable, SourceResolutionError
 from .playback.interfaces import PlaybackSession
 from .playback.requests import current_request, playback_request, request_is_cancelled
@@ -130,15 +132,6 @@ __red_end_user_data_statement__ = (
     "Queue requester IDs, SoundCloud private share tokens, and signed Discord attachment URLs are temporarily held in memory. "
     "They are cleared on track end or cog unload; attachment URLs also have bounded expiry. No songs are saved to disk."
 )
-
-
-def _base_title(title: Any) -> str:
-    """Return a title without its parenthesised version suffix.
-
-    Tidal names a version "Song (Live at ...)"; the song itself is the part
-    before the parenthesis.
-    """
-    return normalize_identity_text(str(title or "").split("(")[0])
 
 
 def _first_image_url(images: Any) -> str | None:
@@ -546,24 +539,6 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._guild_settings_cache[cache_key] = value
         return value
 
-    async def _build_tidal_token_snapshot(self, session: Any) -> TokenSnapshot:
-        """Extract persisted OAuth fields from an authenticated TIDAL session."""
-        def _get_state() -> Tuple[Any, Any, Any, Any]:
-            return (
-                session.expiry_time,
-                session.token_type,
-                session.access_token,
-                session.refresh_token,
-            )
-        expiry_time, token_type, access, refresh = await self.tidal._run_blocking(_get_state, timeout=5.0)
-        expiry_aware = _ensure_aware(expiry_time) if expiry_time else None
-        return TokenSnapshot(
-            token_type=token_type,
-            access_token=access,
-            refresh_token=refresh,
-            expiry_time=int(expiry_aware.timestamp()) if expiry_aware else 0,
-        )
-
     def _guild_lock(self, guild_id: int) -> asyncio.Lock:
         """Return the guild's playback lock.
 
@@ -669,13 +644,8 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             cancel_event.set()
         self._cancel_guild_background_tasks(guild_id)
         async with self._controller_lock(guild_id):
-            self._stop_controller_view(guild_id)
-            message = self._controller_messages.pop(guild_id, None)
+            message = self._clear_controller_locked(guild_id)
             self._playback_channels.pop(guild_id, None)
-            self._controller_meta.pop(guild_id, None)
-            self._current_meta.pop(guild_id, None)
-            self._controller_last_refresh.pop(guild_id, None)
-            self._current_entries.pop(guild_id, None)
         self._recent_track_ids.pop(guild_id, None)
         self._recent_track_signatures.pop(guild_id, None)
         self._autoplay_cache.pop(guild_id, None)
@@ -811,11 +781,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         if rec_task is not None and not rec_task.done():
             rec_task.cancel()
         self._cancel_controller_progress(guild_id)
-        message = self._controller_messages.pop(guild_id, None)
-        self._stop_controller_view(guild_id)
-        self._current_entries.pop(guild_id, None)
-        self._current_meta.pop(guild_id, None)
-        self._controller_meta.pop(guild_id, None)
+        message = await self._clear_controller(guild_id)
         if message is not None:
             await _delete_message_safe(message)
         if previous is not None and generation == self._guild_generations[guild_id] and not self._closing:
@@ -1094,6 +1060,21 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                 self._pending_spotify_token_info = None
             if self._spotify_auth_manager is None or self.sp is None:
                 raise RuntimeError("Spotify session could not activate after authorization.")
+
+    def _is_spotify_login_active(self, owner_id: int, view: SpotifyLoginView, state: str) -> bool:
+        pending = self._spotify_login_states.get(owner_id)
+        return (
+            self._spotify_login_views.get(owner_id) is view
+            and pending is not None
+            and pending[0] == state
+        )
+
+    def _expire_spotify_login(self, owner_id: int, view: SpotifyLoginView, state: str) -> None:
+        if self._spotify_login_views.get(owner_id) is view:
+            self._spotify_login_views.pop(owner_id, None)
+            pending = self._spotify_login_states.get(owner_id)
+            if pending is not None and pending[0] == state:
+                self._spotify_login_states.pop(owner_id, None)
 
     def _clear_spotify_login(self, owner_id: int) -> None:
         self._spotify_login_states.pop(owner_id, None)
@@ -1431,12 +1412,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             try:
                 message = await ctx.send(embed=make_queue_embed(entry.meta))
                 if not self._closing:
-                    task = asyncio.create_task(self._delete_after(message, QUEUED_EMBED_DELETE_DELAY))
-                    self._tasks.add(task)
-                    def _delete_done(completed: asyncio.Task[None]) -> None:
-                        self._tasks.discard(completed)
-                        _discard_task_exception(completed)
-                    task.add_done_callback(_delete_done)
+                    retain_task(self._tasks, asyncio.create_task(self._delete_after(message, QUEUED_EMBED_DELETE_DELAY)))
             except discord.HTTPException:
                 log.debug("Could not send queued confirmation in guild %s", ctx.guild.id)
         if was_waiting and show_embed and next_up_changed:
@@ -1534,12 +1510,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
 
     @staticmethod
     def _youtube_track_meta(video: YouTubeVideoMetadata) -> TrackMeta:
-        return {
-            "title": video.title, "artist": video.channel or "YouTube",
-            "album": None, "duration": video.duration or 0, "quality": "YouTube audio",
-            "image": video.thumbnail, "share_url": f"https://www.youtube.com/watch?v={video.video_id}",
-            "audio_resolution": None, "track_id": None, "source": "YouTube",
-        }
+        return video.to_track_meta()
 
     @staticmethod
     def _should_match_youtube_on_tidal(video: YouTubeVideoMetadata) -> bool:
@@ -2320,12 +2291,12 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             await self._reply(ctx, "Playnext accepts one track, video, or search. Use play for albums and playlists.")
             return
         external_search = provider_url is None and platform in {"youtube", "soundcloud"}
-        if provider_url is None and (
-            len(query) > 300
-            or any(ord(char) < 32 or unicodedata.category(char) == "Cc" for char in query)
-        ):
-            await self._reply(ctx, "Search terms must be at most 300 characters and contain no control characters.")
-            return
+        if provider_url is None:
+            try:
+                query = validate_search_query(query, max_length=300)
+            except (TypeError, ValueError):
+                await self._reply(ctx, "Search terms must be at most 300 characters and contain no control characters.")
+                return
         if (provider_url is None and not external_search) or (provider_url is not None and provider_url.provider in {ProviderKind.TIDAL, ProviderKind.SPOTIFY}):
             if not await self.check_ready(ctx):
                 return
@@ -2760,8 +2731,9 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
     async def tsearch(self, ctx: commands.Context, *, query: str):
         """Search Tidal and choose from top results."""
         await self._defer(ctx)
-        query = query.strip()
-        if not query or len(query) > 300 or any(unicodedata.category(char) == "Cc" for char in query):
+        try:
+            query = validate_search_query(query, max_length=300)
+        except (TypeError, ValueError):
             await self._reply(ctx, "Search terms must be 1–300 characters and contain no control characters.")
             return
         channel = getattr(getattr(ctx.author, "voice", None), "channel", None)

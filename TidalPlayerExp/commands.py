@@ -8,6 +8,7 @@ import discord
 from redbot.core import app_commands, commands
 
 from .domain.normalization import format_duration
+from .playback._tasks import retain_task
 from .playback.errors import PlaybackUnavailable
 from .playback.interfaces import PlaybackSession
 from .playback.requests import current_request, playback_request
@@ -171,15 +172,7 @@ class PlaybackCommands:
         # The owner task releases the claim when it reaches its finally block;
         # if it is wedged in a provider call, force the release after a grace
         # so a later request is not rejected as "batch in progress" forever.
-        task = asyncio.create_task(self._release_batch_after_grace(guild_id, event))
-        self._tasks.add(task)
-
-        def _done(finished: asyncio.Task[None]) -> None:
-            self._tasks.discard(finished)
-            if not finished.cancelled():
-                finished.exception()
-
-        task.add_done_callback(_done)
+        retain_task(self._tasks, asyncio.create_task(self._release_batch_after_grace(guild_id, event)))
 
     async def _release_batch_after_grace(self, guild_id: int, event: asyncio.Event) -> None:
         """Release a cancelled batch claim once its wind-down grace expires."""
@@ -203,11 +196,7 @@ class PlaybackCommands:
             return
         if session is not None and session.snapshot().current is not None:
             return
-        self._current_entries.pop(guild_id, None)
-        self._current_meta.pop(guild_id, None)
-        self._controller_meta.pop(guild_id, None)
-        message = self._controller_messages.pop(guild_id, None)
-        self._stop_controller_view(guild_id)
+        message = await self._clear_controller(guild_id)
         if message is not None:
             try:
                 await message.delete()

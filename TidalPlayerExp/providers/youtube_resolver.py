@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from ..domain.identity import strip_invisible_fillers
 from ..domain.media_hosts import has_control_char, validate_media_url
+from ..domain.models import TrackMeta
 from ..domain.normalization import clamp_text
 from ..playback import ResolvedSource, SourceKind, SourceReference
 from ..playback.errors import PlaybackUnavailable, SourceResolutionError
@@ -48,11 +49,12 @@ _MAX_START_DELAY = 60.0
 _PLAYLIST_DEADLINE = 45.0
 _ALLOWED_HEADERS = {"user-agent": "User-Agent", "referer": "Referer", "origin": "Origin"}
 _API_DURATION = re.compile(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?\Z", re.ASCII)
-_METADATA_TEMPLATE = (
+YOUTUBE_METADATA_TEMPLATE = (
     '{"id":%(id)j,"title":%(title)j,"uploader":%(uploader)j,"channel":%(channel)j,'
     '"duration":%(duration)j,"thumbnail":%(thumbnail)j,"availability":%(availability)j,'
     '"has_drm":%(has_drm)j}'
 )
+_METADATA_TEMPLATE = YOUTUBE_METADATA_TEMPLATE
 _YOUTUBE_MEDIA_DOMAINS: Final = (
     "googlevideo.com",
     "youtube.com",
@@ -172,6 +174,21 @@ class YouTubeVideoMetadata:
             except ValueError:
                 safe_thumb = None
             object.__setattr__(self, "thumbnail", safe_thumb)
+
+    def to_track_meta(self) -> TrackMeta:
+        """Convert validated YouTube metadata to display TrackMeta."""
+        return {
+            "title": self.title,
+            "artist": self.channel or "YouTube",
+            "album": None,
+            "duration": self.duration or 0,
+            "quality": "YouTube audio",
+            "image": self.thumbnail,
+            "share_url": f"https://www.youtube.com/watch?v={self.video_id}",
+            "audio_resolution": None,
+            "track_id": None,
+            "source": "YouTube",
+        }
 
 
 def metadata_from_mapping(payload: object) -> YouTubeVideoMetadata:
@@ -371,6 +388,7 @@ class YouTubeResolver(SubprocessExtractorWorker):
 
 __all__ = [
     "SubprocessExtractorWorker",
+    "YOUTUBE_METADATA_TEMPLATE",
     "YouTubeResolver",
     "YouTubeVideoMetadata",
     "normalize_duration_seconds",

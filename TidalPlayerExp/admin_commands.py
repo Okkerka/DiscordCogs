@@ -217,7 +217,7 @@ class AdminCommandsMixin:
         from .playback.diagnostics import collect_diagnostics
         report = await collect_diagnostics(
             self.bot, self.backend, self.source_factory,
-            tidal_authenticated=self.tidal._login_cache, guild=ctx.guild,
+            tidal_authenticated=self.tidal.cached_login_state, guild=ctx.guild,
             deno_locator=self._native_deno_path,
             managed_deno_version=DENO_VERSION if self.runtime.locate("deno") else None,
         )
@@ -425,15 +425,12 @@ class AdminCommandsMixin:
                     future.cancel()
                 raise
             await ctx.send(embed=_success_embed("Check your DMs for the Tidal login link."))
-            await self.tidal._await_device_login(future, login_url)
-            snapshot = await self._build_tidal_token_snapshot(session)
-            async with self.tidal._refresh_lock:
-                if self._closing or self.tidal.session is not session:
-                    await ctx.send(embed=_error_embed("Tidal login was cancelled. Start login again if needed."))
-                    return
-                await self.tokens.replace(snapshot)
-                self.tidal.invalidate_login_cache()
-            self.tidal.start_refresh_loop()
+            completed = await self.tidal.complete_device_login(
+                session, future, login_url, is_closing=lambda: self._closing,
+            )
+            if not completed:
+                await ctx.send(embed=_error_embed("Tidal login was cancelled. Start login again if needed."))
+                return
             await ctx.send(embed=_success_embed("Tidal authentication successful!"))
         except asyncio.TimeoutError:
             await ctx.send(embed=_error_embed("Authentication timed out. Please try again."))

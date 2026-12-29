@@ -479,9 +479,35 @@ class TidalHandler:
             self._cache.clear()
             await self.tokens.logout()
 
+    @property
+    def cached_login_state(self) -> Optional[bool]:
+        """Return the last cached authentication state without making network calls."""
+        return self._login_cache
+
     def invalidate_login_cache(self) -> None:
         self._login_cache = None
         self._login_cache_time = 0.0
+
+    async def complete_device_login(
+        self,
+        session: Any,
+        future: Any,
+        login_url: Any,
+        *,
+        is_closing: Callable[[], bool],
+    ) -> bool:
+        """Await OAuth device login, persist tokens, and start refresh if still current."""
+        await self._await_device_login(future, login_url)
+        snapshot = await self._run_blocking(
+            lambda: self._session_token_snapshot(session), timeout=5.0,
+        )
+        async with self._refresh_lock:
+            if is_closing() or self.session is not session:
+                return False
+            await self.tokens.replace(snapshot)
+            self.invalidate_login_cache()
+        self.start_refresh_loop()
+        return True
 
     async def is_logged_in(self) -> bool:
         session = self.session

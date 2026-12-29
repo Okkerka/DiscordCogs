@@ -1,6 +1,7 @@
 """Pure parsing and formatting helpers with no Discord or provider dependency."""
 
 import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Final
 
@@ -70,3 +71,19 @@ def format_duration(seconds: int) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{remainder:02d}"
     return f"{minutes:02d}:{remainder:02d}"
+
+
+def validate_search_query(value: object, *, max_length: int = 300) -> str:
+    """Validate and strip a user-supplied search query against length and control chars."""
+    if not isinstance(value, str):
+        raise TypeError("Search query must be a string")
+    query = value.strip()
+    if (
+        not query
+        or len(query) > max_length
+        or any(ord(char) < 32 or unicodedata.category(char) == "Cc" for char in query)
+    ):
+        raise ValueError(
+            f"Search terms must be 1–{max_length} characters and contain no control characters."
+        )
+    return query

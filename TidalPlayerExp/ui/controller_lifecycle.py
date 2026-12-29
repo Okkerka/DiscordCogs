@@ -10,10 +10,10 @@ from typing import Any, Callable
 
 import discord
 
+from ..playback._tasks import retain_task
 from ..playback.errors import PlaybackUnavailable
 from ..playback.models import PlaybackSnapshot
 from ..providers.tidal_handler import (
-    discard_task_exception as _discard_task_exception,
     log_provider_failure as _log_provider_failure,
 )
 from .controller import PlayerControllerView
@@ -243,15 +243,23 @@ class ControllerLifecycleMixin:
             position=position,
         )
 
+    def _clear_controller_locked(self, guild_id: int) -> discord.Message | None:
+        """Pop controller state while holding ``_controller_lock(guild_id)``."""
+        self._stop_controller_view(guild_id)
+        message = self._controller_messages.pop(guild_id, None)
+        self._controller_meta.pop(guild_id, None)
+        self._current_meta.pop(guild_id, None)
+        self._controller_last_refresh.pop(guild_id, None)
+        self._current_entries.pop(guild_id, None)
+        return message
+
+    async def _clear_controller(self, guild_id: int) -> discord.Message | None:
+        """Synchronously clear controller state under the guild controller lock."""
+        async with self._controller_lock(guild_id):
+            return self._clear_controller_locked(guild_id)
+
     def _schedule_message_delete(self, message: discord.Message) -> None:
-        task = asyncio.create_task(_delete_message_safe(message))
-        self._tasks.add(task)
-
-        def _done(completed: asyncio.Task[None]) -> None:
-            self._tasks.discard(completed)
-            _discard_task_exception(completed)
-
-        task.add_done_callback(_done)
+        retain_task(self._tasks, asyncio.create_task(_delete_message_safe(message)))
 
     async def _resend_controller_for_track_start(
         self, *, guild_id: int, ctx: Any | None = None,
@@ -602,14 +610,7 @@ class ControllerLifecycleMixin:
             delay = float(_tp_attr("QUEUED_EMBED_DELETE_DELAY", QUEUED_EMBED_DELETE_DELAY))
             message = await safe_followup(interaction, embed=make_queue_embed(meta), wait=True)
             if message is not None and not self._closing:
-                task = asyncio.create_task(self._delete_after(message, delay))
-                self._tasks.add(task)
-
-                def _done(completed: asyncio.Task[None]) -> None:
-                    self._tasks.discard(completed)
-                    _discard_task_exception(completed)
-
-                task.add_done_callback(_done)
+                retain_task(self._tasks, asyncio.create_task(self._delete_after(message, delay)))
             return "queued"
         except asyncio.CancelledError:
             raise
