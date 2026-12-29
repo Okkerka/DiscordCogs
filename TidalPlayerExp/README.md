@@ -8,10 +8,13 @@ is unchanged; this cog has its own configuration and TIDAL login.
 
 - Red 3.5.24 or newer on Python 3.11 or newer. Red owns its `discord.py` version;
   do not install a separate Discord library for this cog.
-- The cog requirements from `info.json`, including PyNaCl, davey (Discord DAVE),
-  imageio-ffmpeg, yt-dlp with EJS, and Deno. Downloader installs these. Load or
-  reload the cog after installation; it recovers voice dependencies that Discord
-  missed before Red made Downloader's library directory visible.
+- The cog requirements from `info.json`, including PyNaCl, davey (Discord DAVE,
+  pinned to `davey>=0.1.0,<0.2` for compatibility with Red's `discord.py 2.7.x` —
+  `davey 0.2.x` breaks DAVE E2EE and causes silent audio; `setup doctor` flags
+  incompatible versions), imageio-ffmpeg, yt-dlp with EJS, and Deno. Downloader
+  installs these. Load or reload the cog after installation; it recovers voice
+  dependencies that Discord missed before Red made Downloader's library directory
+  visible.
 - A host with compatible dependency wheels/binaries, permission to run FFmpeg
   and Deno, and outbound Discord voice and media access. No Lavalink host access
   is required. Some restricted hosting plans cannot run native voice.
@@ -45,7 +48,9 @@ cog; it never unloads other cogs for you.
 If `load`/`reload` keeps the bot typing, do not repeatedly issue the command.
 Startup logs identify import, construction, voice, runtime cleanup, configuration,
 provider initialization, and registration stages. Cog initialization has a
-90-second cancellation deadline and failed loads release their resources;
+90-second cancellation deadline (including a bounded 5-second non-fatal
+concurrent warmup of FFmpeg, `yt-dlp`, and Deno discovery) and failed loads
+release their resources;
 shutdown also logs each cleanup stage. A blocked OS/native filesystem operation
 can still delay cancellation while its worker safely stops. If the final log is
 `startup: cog registered`, the cog's setup returned and Red is still finishing its
@@ -152,19 +157,26 @@ is not a guarantee that every site or individual track currently works.
   that same YouTube video. A fallback displays the YouTube title and link.
   Matching requires the complete song title, explicit artist identity, and
   matching recording variants; a shorter title such as "Love" cannot substitute
-  for "Love Song". Uncertain matches stay on YouTube. Use `[p]yplay` to force
-  that outcome deliberately: it searches YouTube (or takes one YouTube video
-  link) and never tries the TIDAL catalog.
+  for "Love Song", and large duration mismatches against the video are rejected.
+  YouTube videos longer than 15 minutes (`> 900s`), explicit mix/compilation
+  titles (such as `1 hour`, `full album`, `music mix`, or `DJ set`), and titles
+  consisting only of invisible/filler characters skip TIDAL matching and
+  recommendations to play directly from YouTube. Uncertain matches stay on
+  YouTube. Use `[p]yplay` to force that outcome deliberately: it searches
+  YouTube (or takes one YouTube video link) and never tries the TIDAL catalog.
 - TIDAL media links accept `/browse/`, a trailing `/u` share suffix, and ordinary
   trailing slashes. YouTube watch, `youtu.be`, mobile, Music, Shorts, Live and
   embed links are supported, including `youtube-nocookie.com` video embeds.
   Time/tracking parameters do not change which video is queued; they do not
   seek playback. Channel/profile pages and arbitrary redirect links are not media
   links, and unavailable or region-restricted content can still fail.
-- YouTube duration comes from `contentDetails` in the existing metadata API
-  request, or from the extractor without an API key. If flat playlist metadata
-  lacks duration, it is filled in when audio is resolved. Unknown/live duration
-  displays `Unknown`, not `00:00`; hour-long recordings use `h:mm:ss`.
+- YouTube metadata uses a lightweight keep-alive `aiohttp` YouTube Data API v3
+  client (no `google-api-python-client` dependency) when a key is configured,
+  reading duration from `contentDetails` in the same request. Without an API
+  key, it tries YouTube's fast keyless `oEmbed` endpoint first and falls back to
+  `yt-dlp` when needed. If flat playlist metadata lacks duration, it is filled
+  in when audio is resolved. Unknown/live duration displays `Unknown`, not
+  `00:00`; hour-long recordings use `h:mm:ss`.
 - A video URL containing `list=` still plays that video only. Use an explicit
   YouTube `/playlist?list=...` URL to request playlist import. Keyless imports
   are capped at 100 items; the optional Data API path supports up to 1,000.
@@ -260,9 +272,11 @@ Uploaded files do not trigger autoplay or recommendation searches, and their
 controllers omit those controls. The server's autoplay setting for regular music
 is unchanged; manually queued tracks still play normally after an upload.
 The player panel displays a visual progress bar and a live Discord countdown
-(`Ends <t:...:R>`), refreshes in place every 10 seconds while playing, and
-freezes while paused. Seek, replay, and volume rebuffering update the existing
-panel in place without reposting it.
+(`Ends <t:...:R>`), refreshes in place on an adaptive 10–30 second interval based
+on track length (`max(10s, min(30s, duration / 16))`) while playing, and freezes
+while paused. Track transitions reuse the existing panel in place when it is
+still the latest channel message; seek, replay, and volume rebuffering also
+update it in place without reposting.
 
 After updating, reload `TidalPlayerExp` and synchronize this cog's slash commands
 using your bot's normal Red slash-command setup. Command names such as `play`,
@@ -271,9 +285,21 @@ using your bot's normal Red slash-command setup. Command names such as `play`,
 ## Reliability and resource use
 
 Queues hold stable track/video identifiers and display metadata, not expiring
-media URLs. A source is resolved only when it is about to play. Each guild has
+media URLs. A source is resolved lazily when it is about to play; while a track
+is playing, the single next queued track may be speculatively prefetched roughly
+15 seconds before the current track ends, and prefetch automatically updates or
+cancels on mid-song `enqueue`, `playnext`, `remove`, `move`, `shuffle`,
+`repeat`, and `pause`/`resume` changes. Each guild has
 one serial playback worker and one active FFmpeg process; YouTube, SoundCloud,
 and Bandcamp extraction share at most two isolated child processes across the cog.
+To cut redundant provider round-trips without inflating memory, TIDAL track
+objects are primed into the cache on direct queueing, YouTube matches,
+recommendations, and autoplay; background recommendation searches and Last.fm
+lookups use separate bounded TTL caches isolated from foreground searches; full
+cache buckets purge expired entries before evicting live ones; TIDAL pagination
+bounds fetches with `num_tracks` and uses 2-way concurrent page loads when the
+total count is known; and external bulk imports resolve through ordered sliding
+windows (up to 8 in-flight), cancelling remaining tasks on stop or a full queue.
 No songs are downloaded or cached to disk: yt-dlp runs with downloads and caching
 disabled, and FFmpeg outputs audio through a pipe to Discord. There is no song
 download folder to periodically clear. FFmpeg's small diagnostic temporary file
