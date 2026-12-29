@@ -55,6 +55,7 @@ from .ui.spotify_login import SPOTIFY_LOGIN_TTL, SpotifyCallbackModal, SpotifyLo
 from .ui.track_select import TrackSelectView
 from .playback._tasks import retain_task
 from .playback.errors import PlaybackUnavailable, SourceResolutionError
+from .playback.importer import CollectionImporter, ImportSpec, bounded_map
 from .playback.interfaces import PlaybackSession
 from .playback.requests import current_request, playback_request, request_is_cancelled
 from .playback.models import PlaybackEntry, PlaybackSnapshot, SourceKind, SourceReference
@@ -206,7 +207,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
 
     __slots__ = (
         "bot", "config", "tidal", "sp", "yt", "_tasks", "_guild_locks",
-        "_cancel_events", "_last_progress_edit", "_initialized", "_current_meta", "backend", "tokens",
+        "_cancel_events", "_importer", "_initialized", "_current_meta", "backend", "tokens",
         "_controller_messages", "_playback_channels", "_controller_meta", "_recent_track_ids",
         "_recent_track_signatures", "_autoplay_tasks",
         "_recommendation_cache", "_recommendation_tasks", "_recommendation_task_sources",
@@ -268,7 +269,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._tasks: Set[asyncio.Task] = set()
         self._guild_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._cancel_events: Dict[int, asyncio.Event] = {}
-        self._last_progress_edit: Dict[int, float] = {}
+        self._importer = CollectionImporter(lambda: PROGRESS_EDIT_RATELIMIT)
         self._current_meta: Dict[int, TrackMeta] = {}
         self._controller_messages: Dict[int, discord.Message] = {}
         self._persistent_view: PlayerControllerView | None = None
@@ -480,9 +481,17 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._recent_track_signatures.clear()
         self._current_meta.clear()
         self._current_entries.clear()
-        self._last_progress_edit.clear()
+        self._importer.clear()
         self._controller_last_refresh.clear()
         log.info("TidalPlayerExp cog unloaded")
+
+    @property
+    def _last_progress_edit(self) -> Dict[int, float]:
+        return self._importer.last_progress_edit
+
+    @_last_progress_edit.setter
+    def _last_progress_edit(self, value: Dict[int, float]) -> None:
+        self._importer.last_progress_edit = value
 
     def _get_http_session(self) -> aiohttp.ClientSession:
         """Return the shared keep-alive aiohttp session (aliased on _lastfm_session)."""
@@ -1324,46 +1333,31 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         color: int,
         total: int,
     ) -> Tuple[int, int, bool, bool]:
-        """Admit a collection import stream, reporting progress as it goes.
+        """Admit a collection import stream via the shared CollectionImporter."""
+        spec = ImportSpec(
+            guild_id=guild_id,
+            stop_generation=stop_generation,
+            cancel=cancel,
+            message=message,
+            title=title,
+            color=color,
+            total=total,
+            batch_size=SEARCH_BATCH_SIZE,
+        )
 
-        Provider-specific fetching stays in the caller; this owns the shared
-        cancellation, admission, progress and failure-counting rules so both
-        collection importers behave the same way.
-        """
-        queued = skipped = processed = 0
-        capacity_hit = False
-        interrupted = False
-        async for item in entries:
-            if (cancel.is_set() or self._closing
-                    or stop_generation != self._stop_generations[guild_id]
-                    or await self.backend.get(guild_id) is not session):
-                interrupted = True
-                break
-            if isinstance(item, BaseException):
-                if not isinstance(item, Exception):
-                    raise item
-                # One unavailable provider item must not abort the import.
-                skipped += 1
-                processed += 1
-            else:
-                outcome = await self._admit_entry(
-                    ctx, session, item, show_embed=False, stop_generation=stop_generation,
-                )
-                processed += 1
-                if outcome != "queued":
-                    capacity_hit = outcome == "capacity"
-                    if capacity_hit:
-                        skipped += 1
-                    interrupted = True
-                    break
-                queued += 1
-            if processed % SEARCH_BATCH_SIZE == 0:
-                await self._edit_progress_message(message, discord.Embed(
-                    title=title,
-                    description=f"Queued {queued}/{total}. Skipped {skipped}.",
-                    color=color,
-                ))
-        return queued, skipped, capacity_hit, interrupted
+        async def _is_current() -> bool:
+            return not (
+                cancel.is_set()
+                or self._closing
+                or stop_generation != self._stop_generations[guild_id]
+                or await self.backend.get(guild_id) is not session
+            )
+
+        return await self._importer.admit_entries(
+            ctx, session, entries, spec,
+            admit_entry=self._admit_entry,
+            is_current=_is_current,
+        )
 
     async def _admit_entry(self, ctx: commands.Context, session: PlaybackSession, entry: PlaybackEntry, *, show_embed: bool = True, stop_generation: int | None = None) -> str:
         """Admit one entry; returns ``queued``, ``cancelled`` or ``capacity``."""
@@ -1707,10 +1701,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
     @staticmethod
     def _import_status(interrupted: bool, cancel: asyncio.Event, *, capacity: bool = False) -> str:
         """One status rule for every collection import: nothing else counts as finished."""
-        if capacity:
-            # A full queue is neither a user cancellation nor a provider fault.
-            return "Stopped"
-        return "Cancelled" if interrupted or cancel.is_set() else "Finished"
+        return CollectionImporter.import_status(interrupted, cancel, capacity=capacity)
 
     @staticmethod
     async def _edit_import_status(
@@ -1727,53 +1718,18 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         partial: bool = False,
     ) -> None:
         """Best-effort final edit of a collection-import progress message."""
-        if message is None:
-            return
-        title = f"Import failed: {label}" if status == "Failed" else f"{status} importing {label}"
-        description = f"Queued {queued}/{total}. Skipped {skipped}."
-        if pending:
-            # An interrupted import never tried everything; name the difference
-            # instead of counting untouched items as failures.
-            description = f"{description} {pending} not attempted."
-        if capacity:
-            description = f"{description} The queue was full; clear it and retry."
-        if partial and status == "Finished":
-            # The counted total is only what the provider listed; say so rather
-            # than presenting a truncated listing as the whole playlist.
-            description = f"{description} The playlist listing was partial; later tracks may be missing."
-        embed = discord.Embed(title=title, description=description, color=color)
-        try:
-            await message.edit(embed=embed)
-        except Exception:
-            return
+        await CollectionImporter.edit_import_status(
+            message, label, status,
+            queued=queued, total=total, skipped=skipped, color=color,
+            pending=pending, capacity=capacity, partial=partial,
+        )
 
     async def _edit_progress_message(self, msg: discord.Message, embed: discord.Embed) -> None:
-        # Rate-limit per message, never per guild: two concurrent imports share a
-        # guild, and a DM has no guild at all. Keying on the guild would let one
-        # message suppress every other one, while keying on a DM's message id
-        # would disable the limit entirely.
-        now = asyncio.get_running_loop().time()
-        last_edit = self._last_progress_edit.get(msg.id)
-        if last_edit is not None and now - last_edit < PROGRESS_EDIT_RATELIMIT:
-            return
-        try:
-            await msg.edit(embed=embed)
-        except Exception:
-            return
-        # A message only needs to be remembered until its window expires, so the
-        # map stays bounded by concurrent imports instead of growing forever.
-        self._prune_progress_edits(now)
-        self._last_progress_edit[msg.id] = now
+        await self._importer.edit_progress_message(msg, embed)
 
     def _prune_progress_edits(self, now: float) -> None:
         """Forget edit timestamps whose rate-limit window has already passed."""
-        stale = [
-            message_id
-            for message_id, edited_at in self._last_progress_edit.items()
-            if now - edited_at >= PROGRESS_EDIT_RATELIMIT
-        ]
-        for message_id in stale:
-            self._last_progress_edit.pop(message_id, None)
+        self._importer.prune_progress_edits(now)
 
     async def _fetch_all_spotify_tracks(self, playlist_id: str) -> List[Any]:
         cancel = _ACTIVE_BATCH_CANCEL.get()
@@ -2098,24 +2054,23 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                         await self._edit_progress_message(pmsg, upd)
                         last_up = current_count
             else:
-                in_flight: deque[asyncio.Task[Optional[Tuple[Any, TrackMeta]]]] = deque()
-                next_idx = 0
                 processed = 0
+                stream = bounded_map(
+                    items,
+                    lambda item: self._resolve_and_extract(item, item_processor, filter_remixes, provider),
+                    concurrency=SEARCH_BATCH_SIZE,
+                    should_stop=lambda: cancel_event.is_set() or self._closing,
+                )
                 try:
-                    while next_idx < min(SEARCH_BATCH_SIZE, total):
-                        if cancel_event.is_set() or self._closing:
-                            interrupted = True
-                            break
-                        in_flight.append(asyncio.create_task(
-                            self._resolve_and_extract(items[next_idx], item_processor, filter_remixes, provider)
-                        ))
-                        next_idx += 1
-                    while in_flight and not interrupted:
+                    async for resolved in stream:
                         if cancel_event.is_set() or await self.backend.get(guild_id) is not player or self._closing:
                             interrupted = True
                             break
-                        resolved = await in_flight[0]
-                        in_flight.popleft()
+                        if isinstance(resolved, BaseException):
+                            if not isinstance(resolved, Exception):
+                                raise resolved
+                            _log_provider_failure(provider, "batch track resolution", resolved)
+                            resolved = None
                         chunk_queued, chunk_skipped, chunk_reason = await self._queue_resolved_chunk(
                             ctx, player, [resolved], cancel_event
                         )
@@ -2126,11 +2081,6 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                             capacity_hit = chunk_reason == "capacity"
                             interrupted = True
                             break
-                        if next_idx < total and not cancel_event.is_set() and not self._closing:
-                            in_flight.append(asyncio.create_task(
-                                self._resolve_and_extract(items[next_idx], item_processor, filter_remixes, provider)
-                            ))
-                            next_idx += 1
                         if processed - last_up >= BATCH_UPDATE_INTERVAL or processed == total:
                             upd = discord.Embed(
                                 title=Messages.PROGRESS_QUEUEING.format(name=trunc_name, count=total),
@@ -2144,11 +2094,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                             await self._edit_progress_message(pmsg, upd)
                             last_up = processed
                 finally:
-                    if in_flight:
-                        for task in in_flight:
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(*in_flight, return_exceptions=True)
+                    await stream.aclose()
             if queued:
                 await self._refresh_controller(guild_id, force=True)
         except Exception as error:
@@ -2626,44 +2572,16 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                 and stop_generation == self._stop_generations[guild_id]
                 and session_current
             )
-            async def entries() -> AsyncIterator[PlaybackEntry | BaseException]:
-                in_flight: deque[asyncio.Task[PlaybackEntry]] = deque()
-                next_idx = 0
-                try:
-                    while next_idx < min(SEARCH_BATCH_SIZE, total):
-                        if (
-                            cancel.is_set()
-                            or self._closing
-                            or stop_generation != self._stop_generations[guild_id]
-                        ):
-                            return
-                        in_flight.append(asyncio.create_task(
-                            self._youtube_entry(videos[next_idx], ctx.author.id)
-                        ))
-                        next_idx += 1
-                    while in_flight:
-                        task = in_flight[0]
-                        try:
-                            entry: PlaybackEntry | BaseException = await task
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            entry = exc
-                        in_flight.popleft()
-                        yield entry
-                        if next_idx < total and not cancel.is_set() and not self._closing:
-                            in_flight.append(asyncio.create_task(
-                                self._youtube_entry(videos[next_idx], ctx.author.id)
-                            ))
-                            next_idx += 1
-                finally:
-                    if in_flight:
-                        for task in in_flight:
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(*in_flight, return_exceptions=True)
-
-            entry_stream = entries()
+            entry_stream = bounded_map(
+                videos,
+                lambda video: self._youtube_entry(video, ctx.author.id),
+                concurrency=SEARCH_BATCH_SIZE,
+                should_stop=lambda: (
+                    cancel.is_set()
+                    or self._closing
+                    or stop_generation != self._stop_generations[guild_id]
+                ),
+            )
             try:
                 queued, skipped, capacity_hit, interrupted = await self._admit_collection_entries(
                     ctx, session, entry_stream,
