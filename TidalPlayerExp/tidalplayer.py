@@ -65,11 +65,18 @@ from .playback.backend import NativePlaybackBackend
 from .playback.recommendations import RecommendationsMixin
 from .playback.voice_runtime import initialize_voice_runtime
 from .providers._runtime import BoundedBlockingExecutor
+from .providers.spotify import (
+    SPOTIFY_OAUTH_SCOPE,
+    SPOTIFY_REDIRECT_URI,
+    SpotifyProvider,
+    secret_digest as _secret_digest,
+    spotify_fingerprint as _spotify_fingerprint,
+)
 from .providers.tidal_source import CompositeSourceResolver, TidalSourceResolver
 from .providers.public_audio import PublicAudioResolver
 from .providers.attachments import AttachmentResolver
 from .providers.search import search_provider
-from .providers.youtube_api import YouTubeDataClient, fetch_youtube_oembed
+from .providers.youtube_api import YouTubeCatalog, YouTubeDataClient, fetch_youtube_oembed
 from .providers.youtube_resolver import YouTubeResolver, YouTubeVideoMetadata, _deno_path, _safe_display, parse_youtube_api_duration
 from .providers.tidal_handler import (
     API_SEMAPHORE_LIMIT,
@@ -162,24 +169,9 @@ RECOMMENDATION_SEARCH_CONCURRENCY = 1  # Leave Tidal API capacity for playback r
 RECOMMENDATION_LOOKUP_CONCURRENCY = 2  # Reserve at least one Tidal API slot for foreground commands.
 LASTFM_REQUEST_TIMEOUT = 20.0
 RECENT_TRACK_HISTORY = 50
-SPOTIFY_REDIRECT_URI = "http://127.0.0.1:2402/callback"
-SPOTIFY_OAUTH_SCOPE = "playlist-read-private playlist-read-collaborative"
 YOUTUBE_MATCH_TIMEOUT = 8.0
 YOUTUBE_TIDAL_MATCH_MAX_DURATION = 900
 PROVIDER_RETRY_COOLDOWN = 60.0  # Lazy re-init backoff after a failed provider build.
-
-
-def _secret_digest(value: object) -> str:
-    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
-
-
-def _spotify_fingerprint(tokens: "Mapping[str, str]") -> Tuple[str, str, str]:
-    """Identify an applied token set via SHA-256 digests (no raw secrets)."""
-    return (
-        _secret_digest(tokens.get("client_id")),
-        _secret_digest(tokens.get("client_secret")),
-        _secret_digest(tokens.get("refresh_token")),
-    )
 
 
 def _spotify_item_to_query(item: dict) -> NormalizedCandidate:
@@ -206,7 +198,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
     """Play music from Tidal with full metadata support."""
 
     __slots__ = (
-        "bot", "config", "tidal", "sp", "yt", "_tasks", "_guild_locks",
+        "bot", "config", "tidal", "_spotify", "_youtube_catalog", "_tasks", "_guild_locks",
         "_cancel_events", "_importer", "_initialized", "_current_meta", "backend", "tokens",
         "_controller_messages", "_playback_channels", "_controller_meta", "_recent_track_ids",
         "_recent_track_signatures", "_autoplay_tasks",
@@ -214,10 +206,6 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         "_controller_recommendation_tasks", "_progress_tasks", "_controller_last_refresh", "_current_entries",
         "_recommendation_lookup_slots", "_lastfm_session", "youtube_resolver", "source_factory", "_closing", "_guild_generations",
         "_persistent_view", "_controller_views", "_controller_locks", "_stop_generations", "public_audio_resolver",
-        "_spotify_auth_manager", "_spotify_refresh_token", "_spotify_fingerprint", "_spotify_retry_after",
-        "_spotify_login_states", "_youtube_retry_after", "_youtube_key_fingerprint",
-        "_youtube_build_lock",
-        "_spotify_login_views", "_spotify_commit_lock", "_pending_spotify_token_info",
         "_admission_generations", "_autoplay_cache", "_guild_settings_cache", "_queue_views",
         "_lastfm_api_key", "_lastfm_key_loaded", "_lastfm_similar_cache",
         "_ext_runner",
@@ -251,21 +239,33 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._queue_views: WeakSet[QueueView] = WeakSet()
         self._ext_runner = BoundedBlockingExecutor(max_workers=2, thread_name_prefix="tidal_ext_io")
         self._current_entries: Dict[int, PlaybackEntry] = {}
-        self.sp: Optional[Any] = None
-        self._spotify_auth_manager: Optional[Any] = None
-        self._spotify_refresh_token: Optional[str] = None
-        self._spotify_fingerprint: Optional[Tuple[str, str, str]] = None
-        self._spotify_retry_after = 0.0
-        self._spotify_login_states: Dict[int, Tuple[str, float]] = {}
-        self._spotify_login_views: Dict[int, SpotifyLoginView] = {}
-        self._spotify_commit_lock = asyncio.Lock()
-        self._pending_spotify_token_info: dict[str, Any] | None = None
-        self.yt: Optional[Any] = None
-        self._youtube_retry_after = 0.0
-        # Identifies the API key the installed client was built with, and its
-        # build lock serializes rebuilds so a stale one cannot clobber a newer.
-        self._youtube_key_fingerprint = None
-        self._youtube_build_lock = asyncio.Lock()
+        self._spotify = SpotifyProvider(
+            bot,
+            run_blocking=self._run_ext_blocking,
+            is_closing=lambda: self._closing,
+            retry_cooldown=PROVIDER_RETRY_COOLDOWN,
+            max_items=MAX_ITEMS,
+            login_ttl=SPOTIFY_LOGIN_TTL,
+            login_error_cls=SpotifyLoginError,
+            get_runtime=lambda: {
+                "available": SPOTIFY_AVAILABLE,
+                "spotipy": globals().get("spotipy"),
+                "SpotifyOAuth": globals().get("SpotifyOAuth"),
+                "SpotifyClientCredentials": globals().get("SpotifyClientCredentials"),
+                "MemoryCacheHandler": globals().get("MemoryCacheHandler"),
+            },
+        )
+        self._youtube_catalog = YouTubeCatalog(
+            bot,
+            get_http_session=self._get_http_session,
+            run_ext_blocking=self._run_ext_blocking,
+            run_tidal_blocking=lambda fn, timeout=15.0: self.tidal._run_blocking(fn, timeout=timeout),
+            is_closing=lambda: self._closing,
+            retry_cooldown=PROVIDER_RETRY_COOLDOWN,
+            max_items=MAX_ITEMS,
+            get_api_available=lambda: YOUTUBE_API_AVAILABLE,
+            get_client_cls=lambda: YouTubeDataClient,
+        )
         self._tasks: Set[asyncio.Task] = set()
         self._guild_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._cancel_events: Dict[int, asyncio.Event] = {}
@@ -417,11 +417,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if isinstance(self.yt, YouTubeDataClient):
-            try:
-                await self.yt.close()
-            except Exception as error:
-                _log_provider_failure("YouTube", "session close", error)
+        await self._youtube_catalog.close()
         await self._close_http_session()
         for resource, cleanup in (
             ("Tidal", self.tidal.unload),
@@ -443,19 +439,8 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             self._persistent_view.stop()
             self._persistent_view = None
         self._ext_runner.shutdown()
-
-        self.sp = None
-        self._spotify_auth_manager = None
-        self._spotify_refresh_token = None
-        self._spotify_fingerprint = None
-        self._spotify_retry_after = 0.0
-        self._spotify_login_states.clear()
-        for view in self._spotify_login_views.values():
-            view.stop()
-        self._spotify_login_views.clear()
-        self.yt = None
-        self._youtube_key_fingerprint = None
-        self._youtube_retry_after = 0.0
+        self._spotify.reset()
+        self._youtube_catalog.reset()
         self._tasks.clear()
         self._guild_locks.clear()
         self._controller_locks.clear()
@@ -802,113 +787,120 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         elapsed = asyncio.get_running_loop().time() - t0
         log.info("TidalPlayerExp providers initialized in %.2fs", elapsed)
 
+    @property
+    def sp(self) -> Optional[Any]:
+        return self._spotify.client
+
+    @sp.setter
+    def sp(self, value: Optional[Any]) -> None:
+        self._spotify.client = value
+
+    @property
+    def _spotify_auth_manager(self) -> Optional[Any]:
+        return self._spotify.auth_manager
+
+    @_spotify_auth_manager.setter
+    def _spotify_auth_manager(self, value: Optional[Any]) -> None:
+        self._spotify.auth_manager = value
+
+    @property
+    def _spotify_refresh_token(self) -> Optional[str]:
+        return self._spotify.refresh_token
+
+    @_spotify_refresh_token.setter
+    def _spotify_refresh_token(self, value: Optional[str]) -> None:
+        self._spotify.refresh_token = value
+
+    @property
+    def _spotify_fingerprint(self) -> Optional[Tuple[str, str, str]]:
+        return self._spotify.fingerprint
+
+    @_spotify_fingerprint.setter
+    def _spotify_fingerprint(self, value: Optional[Tuple[str, str, str]]) -> None:
+        self._spotify.fingerprint = value
+
+    @property
+    def _spotify_retry_after(self) -> float:
+        return self._spotify.retry_after
+
+    @_spotify_retry_after.setter
+    def _spotify_retry_after(self, value: float) -> None:
+        self._spotify.retry_after = value
+
+    @property
+    def _spotify_login_states(self) -> Dict[int, Tuple[str, float]]:
+        return self._spotify.login_states
+
+    @_spotify_login_states.setter
+    def _spotify_login_states(self, value: Dict[int, Tuple[str, float]]) -> None:
+        self._spotify.login_states = value
+
+    @property
+    def _spotify_login_views(self) -> Dict[int, SpotifyLoginView]:
+        return self._spotify.login_views
+
+    @_spotify_login_views.setter
+    def _spotify_login_views(self, value: Dict[int, SpotifyLoginView]) -> None:
+        self._spotify.login_views = value
+
+    @property
+    def _spotify_commit_lock(self) -> asyncio.Lock:
+        return self._spotify.commit_lock
+
+    @_spotify_commit_lock.setter
+    def _spotify_commit_lock(self, value: asyncio.Lock) -> None:
+        self._spotify.commit_lock = value
+
+    @property
+    def _pending_spotify_token_info(self) -> dict[str, Any] | None:
+        return self._spotify.pending_token_info
+
+    @_pending_spotify_token_info.setter
+    def _pending_spotify_token_info(self, value: dict[str, Any] | None) -> None:
+        self._spotify.pending_token_info = value
+
+    @property
+    def yt(self) -> Optional[Any]:
+        return self._youtube_catalog.client
+
+    @yt.setter
+    def yt(self, value: Optional[Any]) -> None:
+        self._youtube_catalog.client = value
+
+    @property
+    def _youtube_retry_after(self) -> float:
+        return self._youtube_catalog.retry_after
+
+    @_youtube_retry_after.setter
+    def _youtube_retry_after(self, value: float) -> None:
+        self._youtube_catalog.retry_after = value
+
+    @property
+    def _youtube_key_fingerprint(self) -> Optional[str]:
+        return self._youtube_catalog.key_fingerprint
+
+    @_youtube_key_fingerprint.setter
+    def _youtube_key_fingerprint(self, value: Optional[str]) -> None:
+        self._youtube_catalog.key_fingerprint = value
+
+    @property
+    def _youtube_build_lock(self) -> asyncio.Lock:
+        return self._youtube_catalog.build_lock
+
+    @_youtube_build_lock.setter
+    def _youtube_build_lock(self, value: asyncio.Lock) -> None:
+        self._youtube_catalog.build_lock = value
+
     async def _initialize_spotify(
         self, *, tokens: Mapping[str, str] | None = None, retry_if_missing: bool = False,
     ) -> None:
-        async with self._spotify_commit_lock:
-            if tokens is not None and self.sp is not None and (
-                self._spotify_fingerprint == _spotify_fingerprint(tokens)
-                or self._spotify_fingerprint == (
-                    str(tokens.get("client_id") or ""),
-                    str(tokens.get("client_secret") or ""),
-                    str(tokens.get("refresh_token") or ""),
-                )
-            ):
-                # Persisting a rotated refresh token notifies this cog as well;
-                # rebuilding for our own write would blank the live client.
-                return
-            if retry_if_missing:
-                if self.sp is not None or self._closing:
-                    return
-                now = asyncio.get_running_loop().time()
-                if now < self._spotify_retry_after:
-                    return
-                self._spotify_retry_after = now + PROVIDER_RETRY_COOLDOWN
-            await self._initialize_spotify_locked()
-            if retry_if_missing and self.sp is not None:
-                self._spotify_retry_after = 0.0
+        await self._spotify.initialize(
+            tokens=tokens, retry_if_missing=retry_if_missing,
+            init_locked=self._initialize_spotify_locked,
+        )
 
     async def _initialize_spotify_locked(self) -> None:
-        """Build a fresh client, then swap it in; readers never see a half state."""
-        initial_token_info = self._pending_spotify_token_info
-        if not SPOTIFY_AVAILABLE:
-            self._apply_spotify(None, None, None, _spotify_fingerprint({}))
-            return
-        tokens = await self.bot.get_shared_api_tokens("spotify")
-        cid = tokens.get("client_id")
-        csec = tokens.get("client_secret")
-        if not cid or not csec:
-            self._apply_spotify(None, None, None, _spotify_fingerprint({}))
-            return
-        client: Any | None = None
-        oauth: Any | None = None
-        refresh_token: str | None = None
-        stored_refresh_token = tokens.get("refresh_token")
-        if (
-            initial_token_info is not None
-            and stored_refresh_token
-            and stored_refresh_token == str(initial_token_info.get("refresh_token") or "")
-        ):
-            try:
-                oauth = self._new_spotify_oauth(cid, csec, token_info=initial_token_info)
-                client = await self._run_ext_blocking(
-                    lambda: spotipy.Spotify(auth_manager=oauth, requests_timeout=15.0),
-                    timeout=15.0,
-                )
-                refresh_token = str(initial_token_info["refresh_token"])
-            except Exception as error:
-                _log_provider_failure("Spotify", "OAuth session activate", error)
-                client = None
-                oauth = None
-                refresh_token = None
-        elif stored_refresh_token:
-            # Isolate OAuth restore so a revoked user token falls back to client credentials.
-            try:
-                token_info = {
-                    "access_token": "",
-                    "refresh_token": stored_refresh_token,
-                    "expires_at": 0,
-                    "scope": SPOTIFY_OAUTH_SCOPE,
-                }
-                oauth = self._new_spotify_oauth(cid, csec, token_info=token_info)
-                validated = await self._run_ext_blocking(
-                    lambda: oauth.validate_token(token_info),
-                    timeout=15.0,
-                )
-                if isinstance(validated, dict) and validated.get("refresh_token"):
-                    client = await self._run_ext_blocking(
-                        lambda: spotipy.Spotify(auth_manager=oauth, requests_timeout=15.0),
-                        timeout=15.0,
-                    )
-                    refresh_token = str(validated["refresh_token"])
-                    if refresh_token != stored_refresh_token:
-                        await self.bot.set_shared_api_tokens(
-                            "spotify", refresh_token=refresh_token,
-                        )
-            except Exception as error:
-                _log_provider_failure("Spotify", "OAuth session restore", error)
-                client = None
-                oauth = None
-                refresh_token = None
-        if client is None:
-            oauth = None
-            try:
-                client = await self._run_ext_blocking(
-                    lambda: spotipy.Spotify(
-                        client_credentials_manager=SpotifyClientCredentials(
-                            cid, csec, cache_handler=MemoryCacheHandler(),
-                        ),
-                        requests_timeout=15.0,
-                    ),
-                    timeout=15.0,
-                )
-            except Exception as error:
-                _log_provider_failure("Spotify", "client initialization", error)
-                client = None
-        if self._closing:
-            return
-        applied_token = refresh_token if refresh_token is not None else str(stored_refresh_token or "")
-        self._apply_spotify(client, oauth, refresh_token, _spotify_fingerprint({"client_id": cid, "client_secret": csec, "refresh_token": applied_token}))
+        await self._spotify.initialize_locked(oauth_factory=self._new_spotify_oauth)
 
     def _apply_spotify(
         self,
@@ -917,55 +909,23 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         refresh_token: str | None,
         fingerprint: Tuple[str, str, str],
     ) -> None:
-        """Swap the Spotify client in one assignment each; never mid-build."""
-        self.sp = client
-        self._spotify_auth_manager = manager
-        self._spotify_refresh_token = refresh_token
-        self._spotify_fingerprint = fingerprint
+        self._spotify.apply(client, manager, refresh_token, fingerprint)
 
     async def _spotify_ready(self) -> bool:
-        """Retry a failed Spotify build lazily, with a cooldown, on first use."""
-        if self.sp is not None:
-            return True
-        await self._initialize_spotify(retry_if_missing=True)
-        return self.sp is not None
+        return await self._spotify.is_ready(initialize_fn=self._initialize_spotify)
 
     async def _youtube_ready(self) -> bool:
-        """Retry a failed YouTube build lazily, with a cooldown, on first use."""
-        if self.yt is not None:
-            return True
-        await self._initialize_youtube(retry_if_missing=True)
-        return self.yt is not None
+        return await self._youtube_catalog.is_ready(initialize_fn=self._initialize_youtube)
 
     @staticmethod
     def _parse_spotify_callback(callback_url: str, expected_state: str) -> str:
-        try:
-            parsed = urlsplit(callback_url.strip())
-            is_expected_redirect = (
-                parsed.scheme == "http"
-                and parsed.hostname == "127.0.0.1"
-                and parsed.port == 2402
-                and parsed.path == "/callback"
-                and parsed.username is None
-                and parsed.password is None
-            )
-        except ValueError:
-            raise SpotifyLoginError("Invalid Spotify redirect URL.") from None
-        if not is_expected_redirect:
-            raise SpotifyLoginError("Invalid Spotify redirect URL.")
-
-        query = parse_qs(parsed.query, keep_blank_values=True)
-        if query.get("error"):
-            raise SpotifyLoginError("Spotify authorization was denied.")
-        states = query.get("state", [])
-        if len(states) != 1 or not secrets.compare_digest(states[0], expected_state):
-            raise SpotifyLoginError("Invalid Spotify OAuth state.")
-        codes = query.get("code", [])
-        if len(codes) != 1 or not codes[0]:
-            raise SpotifyLoginError(
-                "Spotify callback did not include an authorization code."
-            )
-        return codes[0]
+        provider = SpotifyProvider(
+            None, run_blocking=None, is_closing=lambda: False,  # type: ignore[arg-type]
+            retry_cooldown=PROVIDER_RETRY_COOLDOWN, max_items=MAX_ITEMS,
+            login_ttl=SPOTIFY_LOGIN_TTL, login_error_cls=SpotifyLoginError,
+            get_runtime=dict,
+        )
+        return provider.parse_callback(callback_url, expected_state)
 
     @staticmethod
     def _new_spotify_oauth(
@@ -987,87 +947,23 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         )
 
     async def _begin_spotify_login(self, owner_id: int) -> Tuple[str, str]:
-        tokens = await self.bot.get_shared_api_tokens("spotify")
-        client_id = tokens.get("client_id")
-        client_secret = tokens.get("client_secret")
-        if not client_id or not client_secret:
-            raise SpotifyLoginError("Spotify client credentials are not configured.")
-        state = secrets.token_urlsafe(32)
-        expires_at = asyncio.get_running_loop().time() + SPOTIFY_LOGIN_TTL
-        oauth = self._new_spotify_oauth(
-            client_id,
-            client_secret,
-            state=state,
-        )
-        self._spotify_login_states[owner_id] = (state, expires_at)
-        return oauth.get_authorize_url(), state
+        return await self._spotify.begin_login(owner_id, oauth_factory=self._new_spotify_oauth)
 
     async def _complete_spotify_login(self, owner_id: int, callback_url: str) -> None:
-        pending = self._spotify_login_states.get(owner_id)
-        if pending is None:
-            raise SpotifyLoginError("No Spotify login is pending.")
-        state, expires_at = pending
-        if asyncio.get_running_loop().time() >= expires_at:
-            self._clear_spotify_login(owner_id)
-            raise SpotifyLoginError("Spotify login expired. Start it again.")
-
-        code = self._parse_spotify_callback(callback_url, state)
-        tokens = await self.bot.get_shared_api_tokens("spotify")
-        client_id = tokens.get("client_id")
-        client_secret = tokens.get("client_secret")
-        if not client_id or not client_secret:
-            raise SpotifyLoginError("Spotify client credentials are not configured.")
-
-        oauth = self._new_spotify_oauth(client_id, client_secret, state=state)
-        token_info = await self._run_ext_blocking(
-            lambda: oauth.get_access_token(code, as_dict=True, check_cache=False),
-            timeout=20.0,
+        await self._spotify.complete_login(
+            owner_id, callback_url,
+            oauth_factory=self._new_spotify_oauth,
+            init_locked=self._initialize_spotify_locked,
         )
-        if not isinstance(token_info, dict) or not token_info.get("refresh_token"):
-            raise SpotifyLoginError("Spotify did not return a refreshable token.")
-
-        # Serialize persistence and activation with logout so an in-flight
-        # credential write cannot restore authorization after logout returns.
-        async with self._spotify_commit_lock:
-            if self._closing or self._spotify_login_states.get(owner_id) != pending:
-                raise SpotifyLoginError("Spotify login is no longer pending. Start it again.")
-            if asyncio.get_running_loop().time() >= expires_at:
-                self._clear_spotify_login(owner_id)
-                raise SpotifyLoginError("Spotify login expired. Start it again.")
-
-            self._clear_spotify_login(owner_id)
-            await self.bot.set_shared_api_tokens(
-                "spotify",
-                refresh_token=str(token_info["refresh_token"]),
-            )
-            self._pending_spotify_token_info = token_info
-            try:
-                await self._initialize_spotify_locked()
-            finally:
-                self._pending_spotify_token_info = None
-            if self._spotify_auth_manager is None or self.sp is None:
-                raise RuntimeError("Spotify session could not activate after authorization.")
 
     def _is_spotify_login_active(self, owner_id: int, view: SpotifyLoginView, state: str) -> bool:
-        pending = self._spotify_login_states.get(owner_id)
-        return (
-            self._spotify_login_views.get(owner_id) is view
-            and pending is not None
-            and pending[0] == state
-        )
+        return self._spotify.is_login_active(owner_id, view, state)
 
     def _expire_spotify_login(self, owner_id: int, view: SpotifyLoginView, state: str) -> None:
-        if self._spotify_login_views.get(owner_id) is view:
-            self._spotify_login_views.pop(owner_id, None)
-            pending = self._spotify_login_states.get(owner_id)
-            if pending is not None and pending[0] == state:
-                self._spotify_login_states.pop(owner_id, None)
+        self._spotify.expire_login(owner_id, view, state)
 
     def _clear_spotify_login(self, owner_id: int) -> None:
-        self._spotify_login_states.pop(owner_id, None)
-        view = self._spotify_login_views.pop(owner_id, None)
-        if view is not None:
-            view.stop()
+        self._spotify.clear_login(owner_id)
 
     async def _run_spotify(
         self,
@@ -1075,85 +971,12 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         *,
         timeout: float,
     ) -> Any:
-        client = self.sp
-        oauth = self._spotify_auth_manager
-        if client is None:
-            await self._initialize_spotify(retry_if_missing=True)
-            client = self.sp
-            oauth = self._spotify_auth_manager
-        if client is None:
-            raise RuntimeError("Spotify client is unavailable")
-        result = await self._run_ext_blocking(
-            lambda: operation(client),
-            timeout=timeout,
+        return await self._spotify.run(
+            operation, timeout=timeout, initialize_fn=self._initialize_spotify,
         )
 
-        if oauth is not None:
-            try:
-                cached_token = oauth.cache_handler.get_cached_token()
-                if (
-                    isinstance(cached_token, dict)
-                    and cached_token.get("refresh_token")
-                    and str(cached_token["refresh_token"]) != self._spotify_refresh_token
-                ):
-                    async with self._spotify_commit_lock:
-                        if self._closing or self.sp is not client or self._spotify_auth_manager is not oauth:
-                            return result
-                        token_info = oauth.cache_handler.get_cached_token()
-                        if isinstance(token_info, dict) and token_info.get("refresh_token"):
-                            refresh_token = str(token_info["refresh_token"])
-                            if refresh_token != self._spotify_refresh_token:
-                                await self.bot.set_shared_api_tokens(
-                                    "spotify",
-                                    refresh_token=refresh_token,
-                                )
-                                self._spotify_refresh_token = refresh_token
-                                if self._spotify_fingerprint is not None:
-                                    # The write dispatches our own token listener;
-                                    # record it so the listener treats it as a no-op.
-                                    self._spotify_fingerprint = (
-                                        self._spotify_fingerprint[0],
-                                        self._spotify_fingerprint[1],
-                                        _secret_digest(refresh_token),
-                                    )
-            except Exception as error:
-                _log_provider_failure("Spotify", "token persistence", error)
-        return result
-
     async def _initialize_youtube(self, *, retry_if_missing: bool = False) -> None:
-        # One build at a time, with tokens read as the build's own final view:
-        # a concurrent token update can neither interleave two swaps nor let a
-        # stale build replace a newer client.
-        async with self._youtube_build_lock:
-            if retry_if_missing:
-                if self.yt is not None or self._closing:
-                    return
-                now = asyncio.get_running_loop().time()
-                if now < self._youtube_retry_after:
-                    return
-                self._youtube_retry_after = now + PROVIDER_RETRY_COOLDOWN
-            tokens = await self.bot.get_shared_api_tokens("youtube")
-            key = tokens.get("api_key")
-            fingerprint = f"key:{_secret_digest(key)}"
-            if self.yt is not None and fingerprint == self._youtube_key_fingerprint:
-                return
-            client: Any | None = None
-            if YOUTUBE_API_AVAILABLE and key:
-                try:
-                    client = YouTubeDataClient(key, session=self._get_http_session())
-                except Exception as error:
-                    _log_provider_failure("YouTube", "client initialization", error)
-            if self._closing:
-                if isinstance(YouTubeDataClient, type) and isinstance(client, YouTubeDataClient):
-                    await client.close()
-                return
-            previous = self.yt
-            self.yt = client
-            if isinstance(YouTubeDataClient, type) and isinstance(previous, YouTubeDataClient) and previous is not client:
-                await previous.close()
-            self._youtube_key_fingerprint = fingerprint
-            if retry_if_missing and client is not None:
-                self._youtube_retry_after = 0.0
+        await self._youtube_catalog.initialize(retry_if_missing=retry_if_missing)
 
     @commands.Cog.listener()
     async def on_red_api_tokens_update(self, service_name: str, api_tokens: Dict[str, str]) -> None:
@@ -1420,65 +1243,15 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
     def _youtube_snippet_metadata(
         video_id: str, snippet: Any, *, duration: int | None = None,
     ) -> YouTubeVideoMetadata:
-        if not isinstance(snippet, dict) or not isinstance(snippet.get("title"), str):
-            raise ValueError("Invalid video metadata")
-        raw_title = snippet["title"].strip()
-        if not raw_title:
-            raise ValueError("Unavailable video")
-        try:
-            title = _safe_display(raw_title, 200)
-        except ValueError:
-            title = "YouTube video"
-        if title.casefold() in YOUTUBE_SKIP_TITLES:
-            raise ValueError("Unavailable video")
-        channel = snippet.get("videoOwnerChannelTitle") or snippet.get("channelTitle")
-        if channel is not None and not isinstance(channel, str):
-            raise ValueError("Invalid video metadata")
-        if channel is not None:
-            try:
-                channel = _safe_display(channel, 100)
-            except ValueError:
-                channel = None
-        thumbnail = None
-        thumbnails = snippet.get("thumbnails")
-        if isinstance(thumbnails, dict):
-            for quality in ("maxres", "standard", "high", "medium", "default"):
-                value = thumbnails.get(quality)
-                if isinstance(value, dict) and isinstance(value.get("url"), str):
-                    thumbnail = value["url"]
-                    break
-        return YouTubeVideoMetadata(video_id, title, channel, duration, thumbnail)
+        return YouTubeCatalog.snippet_metadata(video_id, snippet, duration=duration)
 
     async def _youtube_video_metadata(self, video_id: str) -> YouTubeVideoMetadata:
-        reference = SourceReference(SourceKind.YOUTUBE, video_id)
-        if await self._youtube_ready():
-            try:
-                if isinstance(self.yt, YouTubeDataClient):
-                    response = await self.yt.fetch_video(video_id)
-                else:
-                    response = await self.tidal._run_blocking(
-                        self.yt.videos().list(part="snippet,contentDetails", id=video_id, maxResults=1).execute, timeout=15.0,
-                    )
-                item = response["items"][0]
-                return self._youtube_snippet_metadata(
-                    video_id, item["snippet"],
-                    duration=parse_youtube_api_duration(item.get("contentDetails", {}).get("duration")),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                _log_provider_failure("YouTube", "metadata API", error)
-        if getattr(self.youtube_resolver.fetch_metadata, "__func__", None) is YouTubeResolver.fetch_metadata:
-            oembed = await fetch_youtube_oembed(video_id, session=self._get_http_session())
-            if oembed is not None:
-                title, author, thumb = oembed
-                if title.casefold() in YOUTUBE_SKIP_TITLES:
-                    raise ValueError("Unavailable video")
-                return YouTubeVideoMetadata(video_id, title, author, None, thumb)
-        metadata = await self.youtube_resolver.fetch_metadata(reference)
-        if metadata.title.casefold() in YOUTUBE_SKIP_TITLES:
-            raise ValueError("Unavailable video")
-        return metadata
+        return await self._youtube_catalog.fetch_video_metadata(
+            video_id,
+            youtube_resolver=self.youtube_resolver,
+            ready_fn=self._youtube_ready,
+            snippet_fn=self._youtube_snippet_metadata,
+        )
 
     @staticmethod
     def _youtube_track_meta(video: YouTubeVideoMetadata) -> TrackMeta:
@@ -1732,195 +1505,20 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._importer.prune_progress_edits(now)
 
     async def _fetch_all_spotify_tracks(self, playlist_id: str) -> List[Any]:
-        cancel = _ACTIVE_BATCH_CANCEL.get()
-        all_items: List[Any] = []
-        seen_next: set[str] = set()
-        fields = "items(item(name,artists(name),external_ids,duration_ms)),next,total"
-        if self._closing or (cancel is not None and cancel.is_set()):
-            return []
-        first = await self._run_spotify(
-            lambda client: client.playlist_items(playlist_id, limit=100, offset=0, fields=fields),
-            timeout=20.0,
+        return await self._spotify.fetch_playlist_tracks(
+            playlist_id, cancel=_ACTIVE_BATCH_CANCEL.get(), runner=self._run_spotify,
         )
-        if not isinstance(first, dict):
-            return []
-        page = first.get("items")
-        if not isinstance(page, list) or not page:
-            return []
-        all_items.extend(
-            item for item in page
-            if isinstance(item, dict) and (item.get("item") or item.get("track"))
-        )
-        next_url = first.get("next")
-        if not isinstance(next_url, str) or not next_url:
-            return all_items[:MAX_ITEMS]
-        total = first.get("total")
-        if isinstance(total, int) and not isinstance(total, bool) and total > len(page):
-            offsets = list(range(len(page), min(total, MAX_ITEMS), 100))
-            for start in range(0, len(offsets), 2):
-                if self._closing or (cancel is not None and cancel.is_set()):
-                    break
-                batch_offsets = offsets[start:start + 2]
-                pages = await asyncio.gather(
-                    *(
-                        self._run_spotify(
-                            lambda client, o=off: client.playlist_items(playlist_id, limit=100, offset=o, fields=fields),
-                            timeout=20.0,
-                        )
-                        for off in batch_offsets
-                    )
-                )
-                for resp in pages:
-                    if not isinstance(resp, dict):
-                        continue
-                    items = resp.get("items")
-                    if not isinstance(items, list):
-                        continue
-                    all_items.extend(
-                        item for item in items
-                        if isinstance(item, dict) and (item.get("item") or item.get("track"))
-                    )
-            return all_items[:MAX_ITEMS]
-        seen_next.add(next_url)
-        offset = len(page)
-        while offset < MAX_ITEMS:
-            if self._closing or (cancel is not None and cancel.is_set()):
-                break
-            resp = await self._run_spotify(
-                lambda client, o=offset: client.playlist_items(playlist_id, limit=100, offset=o, fields=fields),
-                timeout=20.0,
-            )
-            if not isinstance(resp, dict):
-                break
-            page = resp.get("items")
-            if not isinstance(page, list) or not page:
-                break
-            all_items.extend(
-                item for item in page
-                if isinstance(item, dict) and (item.get("item") or item.get("track"))
-            )
-            next_url = resp.get("next")
-            if not isinstance(next_url, str) or not next_url or next_url in seen_next:
-                break
-            seen_next.add(next_url)
-            offset += len(page)
-        return all_items[:MAX_ITEMS]
 
     async def _fetch_all_spotify_album_tracks(self, album_id: str, album_meta: dict | None = None) -> Tuple[List[Any], str]:
-        cancel = _ACTIVE_BATCH_CANCEL.get()
-        all_items: List[Any] = []
-        album_name = album_id
-        try:
-            alb = album_meta if album_meta is not None else await self._run_spotify(
-                lambda client: client.album(album_id),
-                timeout=15.0,
-            )
-            if not isinstance(alb, dict):
-                return [], album_name
-            album_name = alb.get("name") or album_id
-            tracks = alb.get("tracks", {})
-            if not isinstance(tracks, dict):
-                return [], album_name
-            page = tracks.get("items")
-            if not isinstance(page, list):
-                return [], album_name
-            all_items.extend(item for item in page if isinstance(item, dict))
-            # `tracks` is the album's embedded paging object. Follow it with
-            # spotipy's public pagination helper rather than its private `_get`,
-            # which may not survive a spotipy upgrade.
-            resp = tracks
-            next_url = resp.get("next")
-            seen_next_urls: set[str] = set()
-            while (
-                isinstance(next_url, str)
-                and next_url
-                and next_url not in seen_next_urls
-                and len(all_items) < MAX_ITEMS
-            ):
-                if self._closing or (cancel is not None and cancel.is_set()):
-                    break
-                seen_next_urls.add(next_url)
-                resp = await self._run_spotify(
-                    lambda client, r=resp: client.next(r),
-                    timeout=20.0,
-                )
-                if not isinstance(resp, dict):
-                    break
-                page = resp.get("items")
-                if not isinstance(page, list):
-                    break
-                all_items.extend(item for item in page if isinstance(item, dict))
-                next_url = resp.get("next")
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            # Re-raise so the caller reports a failed import instead of
-            # presenting a silently truncated album as complete.
-            _log_provider_failure("Spotify", "album fetch", error)
-            raise
-        if len(all_items) > MAX_ITEMS:
-            log.warning("Spotify album %s exceeds %s tracks; truncating import.", album_id, MAX_ITEMS)
-        return all_items[:MAX_ITEMS], album_name
+        return await self._spotify.fetch_album_tracks(
+            album_id, album_meta, cancel=_ACTIVE_BATCH_CANCEL.get(), runner=self._run_spotify,
+        )
 
     async def _fetch_all_youtube_tracks(self, playlist_id: str) -> Tuple[List[Any], bool]:
         """Return the playlist items and whether the listing stopped early."""
-        cancel = _ACTIVE_BATCH_CANCEL.get()
-        all_items: List[Any] = []
-        page_token: Optional[str] = None
-        seen_page_tokens: set[str] = set()
-        raw_count = 0
-        truncated = False
-        while raw_count < MAX_ITEMS:
-            if self._closing or (cancel is not None and cancel.is_set()):
-                truncated = True
-                break
-            if page_token:
-                if page_token in seen_page_tokens:
-                    log.warning(
-                        "YouTube repeated a playlist page token for playlist %s; stopping import.",
-                        playlist_id,
-                    )
-                    truncated = True
-                    break
-                seen_page_tokens.add(page_token)
-            if isinstance(self.yt, YouTubeDataClient):
-                resp = await self.yt.fetch_playlist_items(playlist_id, page_token=page_token, max_results=50)
-            else:
-                kwargs: Dict[str, Any] = {"part": "snippet", "playlistId": playlist_id, "maxResults": 50}
-                if page_token:
-                    kwargs["pageToken"] = page_token
-                resp = await self._run_ext_blocking(
-                    self.yt.playlistItems().list(**kwargs).execute, timeout=20.0
-                )
-            if not isinstance(resp, dict):
-                log.warning("YouTube returned a malformed playlist response for playlist %s.", playlist_id)
-                truncated = True
-                break
-            items = resp.get("items", [])
-            if not isinstance(items, list):
-                log.warning("YouTube returned malformed playlist items for playlist %s.", playlist_id)
-                truncated = True
-                break
-            remaining = MAX_ITEMS - raw_count
-            raw_count += max(1, len(items))
-            for item in items[:remaining]:
-                if not isinstance(item, dict):
-                    continue
-                snippet = item.get("snippet")
-                if not isinstance(snippet, dict):
-                    continue
-                title = str(snippet.get("title") or "").casefold()
-                if title not in YOUTUBE_SKIP_TITLES:
-                    all_items.append(item)
-            next_page_token = resp.get("nextPageToken")
-            if not isinstance(next_page_token, str) or not next_page_token:
-                break
-            if raw_count >= MAX_ITEMS:
-                # More pages exist but the item cap was reached.
-                truncated = True
-                break
-            page_token = next_page_token
-        return all_items[:MAX_ITEMS], truncated
+        return await self._youtube_catalog.fetch_playlist_items(
+            playlist_id, cancel=_ACTIVE_BATCH_CANCEL.get(),
+        )
 
     async def _resolve_and_extract(
         self,
