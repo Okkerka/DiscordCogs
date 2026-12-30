@@ -272,9 +272,15 @@ def test_telemetry_histograms_timeline_events_loop_lag_and_health_flags() -> Non
     assert lag["spikes_over_500ms"] == 1
 
     events = tel.recent_events()
-    assert len(events) == 1
-    assert "LEAK99" not in events[0]["detail"]
-    assert "secret.invalid" not in events[0]["detail"]
+    # One explicit voice event + one automatic event_loop/lag_spike warning event
+    assert len(events) == 2
+    assert any(ev["category"] == "event_loop" and ev["action"] == "lag_spike" for ev in events)
+    voice_ev = next(ev for ev in events if ev["category"] == "voice")
+    assert "LEAK99" not in voice_ev["detail"]
+    assert "secret.invalid" not in voice_ev["detail"]
+    assert len(lag["recent_spikes"]) == 1
+    assert lag["recent_spikes"][0]["lag_ms"] == 650.0
+    assert lag["recent_spikes"][0]["active_tidal_ops"] == []
 
     with tel.track("resolve", "youtube", slow_threshold=1.0):
         clock_now[0] += 2.0
@@ -462,3 +468,131 @@ async def test_new_provider_and_ffmpeg_telemetry_hooks(cog) -> None:
     sp.client = object()
     assert await sp.run(lambda _c: {"ok": True}, timeout=5.0) == {"ok": True}
     assert any(s["stage"] == "spotify_api" and s["tag"] == "call" for s in tel.stage_summary())
+
+
+@pytest.mark.asyncio
+async def test_duration_reads_mapping_proxy_and_rec_search_skips_search_miss(cog) -> None:
+    # 1. PlaybackEntry.meta is a MappingProxyType, not a plain dict.
+    entry = PlaybackEntry(
+        "e_dur", SourceReference(SourceKind.TIDAL, "123"), None,
+        {
+            "title": "Track", "artist": "Artist", "album": None, "duration": 215,
+            "quality": "LOSSLESS", "image": None, "share_url": None,
+            "audio_resolution": None, "track_id": 123,
+        },
+        1,
+    )
+    fake_snap = SimpleNamespace(
+        current=entry,
+        paused=False,
+        queued=(),
+        position=12.3,
+        repeat="off",
+    )
+    fake_vc = SimpleNamespace(is_connected=lambda: True, average_latency=0.04)
+    fake_session = SimpleNamespace(
+        snapshot=lambda: fake_snap,
+        voice_client=fake_vc,
+        _prefetched=None,
+        _prefetch_task=None,
+        _retained_tasks=(),
+    )
+    cog.backend._sessions = {42: fake_session}
+    _, sessions_info = cog._collect_telemetry_context()
+    assert len(sessions_info) == 1
+    assert sessions_info[0]["duration_s"] == 215
+
+    # 2. rec_search foreground peek must not inflate cache.search_miss.
+    tel = cog.telemetry
+    tel.reset()
+    cog.tidal._cache.clear()
+    cog.tidal.session = SimpleNamespace(search=lambda q, models=None: {"tracks": [SimpleNamespace(id=7)]})
+    await cog.tidal.search("artist song", cache_category="rec_search")
+    ctrs = tel.counters()
+    assert ctrs.get(("cache", "search_miss"), 0) == 0
+    assert ctrs.get(("cache", "rec_search_miss"), 0) == 1
+
+    # When already in foreground search cache, rec_search reuses it as a search_hit.
+    await cog.tidal.search("shared query", cache_category="search")
+    await cog.tidal.search("shared query", cache_category="rec_search")
+    ctrs = tel.counters()
+    assert ctrs.get(("cache", "search_miss"), 0) == 1
+    assert ctrs.get(("cache", "search_hit"), 0) == 1
+
+
+@pytest.mark.asyncio
+async def test_lastfm_telemetry_captures_api_and_http_errors(cog, monkeypatch) -> None:
+    tel = cog.telemetry
+    tel.reset()
+    cog._lastfm_api_key = "dummy-test-key"
+    cog._lastfm_key_loaded = True
+    cog._lastfm_similar_cache.clear()
+
+    class _FakeResp:
+        def __init__(self, payload=None, raise_exc=None):
+            self._payload = payload
+            self._raise_exc = raise_exc
+
+        async def __aenter__(self):
+            if self._raise_exc is not None:
+                raise self._raise_exc
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        async def json(self, content_type=None):
+            return self._payload
+
+    responses = [
+        _FakeResp(payload={"error": 6, "message": "Track not found"}),
+        _FakeResp(raise_exc=RuntimeError("boom")),
+    ]
+
+    class _FakeSession:
+        closed = False
+
+        def get(self, *_args, **_kwargs):
+            return responses.pop(0)
+
+    monkeypatch.setattr(cog, "_get_http_session", lambda: _FakeSession())
+
+    assert await cog._lastfm_similar_tracks("Artist", "Song") == []
+    assert await cog._lastfm_similar_tracks("Artist", "Song2") == []
+
+    ctrs = tel.counters()
+    assert ctrs.get(("lastfm", "api_error")) == 1
+    assert ctrs.get(("lastfm", "http_error")) == 1
+    events = tel.recent_events()
+    assert any(ev["category"] == "lastfm" and ev["action"] == "api_error" and ev["detail"] == "code_6" for ev in events)
+    assert any(ev["category"] == "lastfm" and ev["action"] == "http_error" and ev["detail"] == "RuntimeError" for ev in events)
+    assert any(s["stage"] == "lastfm_api" and s["tag"] == "similar" for s in tel.stage_summary())
+
+
+def test_loop_lag_spike_captures_active_ops_and_resets() -> None:
+    clock_now = [10.0]
+    wall_now = [1_700_000_000.0]
+    tel = PlaybackTelemetry(clock=lambda: clock_now[0], wall_clock=lambda: wall_now[0])
+
+    with tel.track("resolve", "tidal", slow_threshold=5.0):
+        tel.record_loop_lag(1.25)
+
+    lag = tel.loop_lag_summary()
+    assert len(lag["recent_spikes"]) == 1
+    spike = lag["recent_spikes"][0]
+    assert spike["lag_ms"] == 1250.0
+    assert spike["active_tidal_ops"] == ["resolve/tidal"]
+    assert "occurred_at_utc" in spike
+    assert isinstance(spike["asyncio_tasks"], int)
+
+    flags = tel.compute_health_flags()
+    lag_flag = next(f for f in flags if f["code"] == "event_loop_lag")
+    assert "active_tidal_ops=1" in lag_flag["message"]
+    assert spike["occurred_at_utc"] in lag_flag["message"]
+
+    tel.reset()
+    assert tel.loop_lag_summary()["recent_spikes"] == []
+    assert tel.recent_events() == []

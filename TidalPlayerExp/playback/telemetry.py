@@ -33,6 +33,7 @@ _MAX_INCIDENTS = 100
 _MAX_EVENTS = 100
 _MAX_TIMELINE_MINUTES = 60
 _MAX_LOOP_LAG_SAMPLES = 256
+_MAX_LOOP_LAG_SPIKES = 10
 _REPORT_CHAR_LIMIT = 1950
 _SCHEMA_VERSION = 1
 
@@ -67,6 +68,7 @@ _SLOW_THRESHOLDS: dict[str, float] = {
     "provider_search": 8.0,
     "extractor_child": 10.0,
     "recommendations": 8.0,
+    "lastfm_api": 5.0,
     "import_collection": 30.0,
     "controller_refresh": 4.0,
     "voice_connect": 8.0,
@@ -260,6 +262,15 @@ class _Event:
     detail: str
 
 
+@dataclass(frozen=True, slots=True)
+class _LoopLagSpike:
+    occurred_at: float
+    wall_at: float
+    lag_seconds: float
+    active_ops: tuple[str, ...]
+    asyncio_tasks: int
+
+
 @dataclass(slots=True)
 class _MinuteBucket:
     minute_epoch: int
@@ -288,6 +299,7 @@ class PlaybackTelemetry:
         "_timeline",
         "_counters",
         "_loop_lag_samples",
+        "_loop_lag_spikes",
         "_loop_lag_count",
         "_loop_lag_max",
         "_loop_lag_over_100ms",
@@ -307,6 +319,7 @@ class PlaybackTelemetry:
         self._timeline: deque[_MinuteBucket] = deque(maxlen=_MAX_TIMELINE_MINUTES)
         self._counters: dict[tuple[str, str], int] = {}
         self._loop_lag_samples: deque[float] = deque(maxlen=_MAX_LOOP_LAG_SAMPLES)
+        self._loop_lag_spikes: deque[_LoopLagSpike] = deque(maxlen=_MAX_LOOP_LAG_SPIKES)
         self._loop_lag_count: int = 0
         self._loop_lag_max: float = 0.0
         self._loop_lag_over_100ms: int = 0
@@ -510,8 +523,16 @@ class PlaybackTelemetry:
             )
 
     def record_loop_lag(self, lag_seconds: float) -> None:
-        """Record an event-loop scheduling lag sample."""
+        """Record an event-loop scheduling lag sample and capture spike forensics."""
         lag = max(0.0, float(lag_seconds)) if math.isfinite(lag_seconds) else 0.0
+        now_mono = float(self._clock())
+        now_wall = float(self._wall_clock())
+        task_count = 0
+        if lag >= 0.5:
+            try:
+                task_count = len(asyncio.all_tasks())
+            except RuntimeError:
+                task_count = 0
         with self._lock:
             self._loop_lag_samples.append(lag)
             self._loop_lag_count += 1
@@ -521,17 +542,33 @@ class PlaybackTelemetry:
                 self._loop_lag_over_100ms += 1
             if lag >= 0.5:
                 self._loop_lag_over_500ms += 1
+                active_ops = tuple(f"{op.stage}/{op.tag}" for op in self._in_flight.values())
+                self._loop_lag_spikes.append(
+                    _LoopLagSpike(now_mono, now_wall, lag, active_ops, task_count)
+                )
+                self._events.append(
+                    _Event(
+                        now_mono,
+                        now_wall,
+                        "event_loop",
+                        "lag_spike",
+                        "warning",
+                        lag,
+                        f"active_{len(active_ops)}",
+                    )
+                )
         if lag >= 0.5:
             log.warning("Telemetry event-loop lag spike lag_ms=%d", int(round(lag * 1000.0)))
 
     def loop_lag_summary(self) -> dict[str, Any]:
-        """Return bounded event-loop lag statistics."""
+        """Return bounded event-loop lag statistics and recent spike snapshots."""
         with self._lock:
             ordered = sorted(self._loop_lag_samples)
             count = self._loop_lag_count
             max_s = self._loop_lag_max
             over_100 = self._loop_lag_over_100ms
             over_500 = self._loop_lag_over_500ms
+            spikes = list(reversed(self._loop_lag_spikes))
         return {
             "samples": count,
             "p50_ms": round(_percentile(ordered, 0.50) * 1000.0, 1),
@@ -539,6 +576,15 @@ class PlaybackTelemetry:
             "max_ms": round(max_s * 1000.0, 1),
             "spikes_over_100ms": over_100,
             "spikes_over_500ms": over_500,
+            "recent_spikes": [
+                {
+                    "occurred_at_utc": _utc_iso(sp.wall_at),
+                    "lag_ms": round(sp.lag_seconds * 1000.0, 1),
+                    "active_tidal_ops": list(sp.active_ops),
+                    "asyncio_tasks": sp.asyncio_tasks,
+                }
+                for sp in spikes
+            ],
         }
 
     def counters(self) -> dict[tuple[str, str], int]:
@@ -789,15 +835,22 @@ class PlaybackTelemetry:
 
         lag = self.loop_lag_summary()
         if lag["samples"] > 0 and (lag["p95_ms"] >= 100.0 or lag["max_ms"] >= 500.0):
+            message = (
+                f"p95={lag['p95_ms']}ms max={lag['max_ms']}ms "
+                f"spikes>500ms={lag['spikes_over_500ms']}"
+            )
+            if lag["recent_spikes"]:
+                latest = lag["recent_spikes"][0]
+                message += (
+                    f" last={latest['occurred_at_utc']} "
+                    f"active_tidal_ops={len(latest['active_tidal_ops'])}"
+                )
             flags.append(
                 {
                     "severity": "warning",
                     "code": "event_loop_lag",
                     "target": "event_loop",
-                    "message": (
-                        f"p95={lag['p95_ms']}ms max={lag['max_ms']}ms "
-                        f"spikes>500ms={lag['spikes_over_500ms']}"
-                    ),
+                    "message": message,
                 }
             )
 
@@ -861,6 +914,7 @@ class PlaybackTelemetry:
             self._timeline.clear()
             self._counters.clear()
             self._loop_lag_samples.clear()
+            self._loop_lag_spikes.clear()
             self._loop_lag_count = 0
             self._loop_lag_max = 0.0
             self._loop_lag_over_100ms = 0

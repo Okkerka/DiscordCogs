@@ -152,22 +152,22 @@ class TidalHandler:
     def _executor_slots(self) -> asyncio.BoundedSemaphore:
         return self._runner.slots
 
-    def _get_cached(self, category: str, key: str) -> Any:
+    def _get_cached(self, category: str, key: str, *, record_miss: bool = True) -> Any:
         bucket = self._cache.get(category)
         if bucket is None:
-            if self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
+            if record_miss and self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
                 self._telemetry.incr("cache", f"{category}_miss")
             return _CACHE_MISS
         entry = bucket.get(key)
         if entry is None:
-            if self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
+            if record_miss and self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
                 self._telemetry.incr("cache", f"{category}_miss")
             return _CACHE_MISS
         value, expiry = entry
         now = asyncio.get_running_loop().time()
         if now > expiry:
             del bucket[key]
-            if self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
+            if record_miss and self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
                 self._telemetry.incr("cache", f"{category}_miss")
             return _CACHE_MISS
         bucket.move_to_end(key)
@@ -621,7 +621,7 @@ class TidalHandler:
         if not self.session:
             return []
         if cache_category != "search":
-            foreground_hit = self._get_cached("search", cache_key)
+            foreground_hit = self._get_cached("search", cache_key, record_miss=False)
             if foreground_hit is not _CACHE_MISS:
                 return foreground_hit
         return await self._cached_lookup(

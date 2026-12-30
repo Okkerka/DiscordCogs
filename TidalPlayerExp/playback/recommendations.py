@@ -160,10 +160,20 @@ class RecommendationsMixin:
             if self._closing:
                 return []
             session = self._get_http_session()
-            async with session.get("https://ws.audioscrobbler.com/2.0/", params=params) as response:
-                response.raise_for_status()
-                payload = await response.json(content_type=None)
+            with track_optional(telemetry, "lastfm_api", "similar"):
+                async with session.get("https://ws.audioscrobbler.com/2.0/", params=params) as response:
+                    response.raise_for_status()
+                    payload = await response.json(content_type=None)
             if not isinstance(payload, dict) or "error" in payload:
+                if telemetry is not None:
+                    err_code = payload.get("error") if isinstance(payload, dict) else None
+                    detail = (
+                        f"code_{err_code}"
+                        if isinstance(err_code, int) and not isinstance(err_code, bool)
+                        else "invalid_payload"
+                    )
+                    telemetry.incr("lastfm", "api_error")
+                    telemetry.record_event("lastfm", "api_error", outcome="warning", detail=detail)
                 return []
             similar = payload.get("similartracks")
             if not isinstance(similar, dict):
@@ -182,6 +192,8 @@ class RecommendationsMixin:
                     artist_name, track_name = artist_name.strip(), track_name.strip()
                     if artist_name and track_name:
                         pairs.append((artist_name, track_name))
+            if telemetry is not None:
+                telemetry.incr("lastfm", "ok" if pairs else "empty")
             now = asyncio.get_running_loop().time()
             if cache is not None and not self._closing and cache_key[0] and cache_key[1]:
                 existing = cache.get(cache_key)
@@ -199,6 +211,9 @@ class RecommendationsMixin:
                 cache[cache_key] = (list(pairs), limit, now + ttl)
             return pairs
         except Exception as error:
+            if telemetry is not None:
+                telemetry.incr("lastfm", "http_error")
+                telemetry.record_event("lastfm", "http_error", outcome="error", detail=type(error).__name__)
             _log_provider_failure("Last.fm", "similar-track lookup", error)
             return []
 

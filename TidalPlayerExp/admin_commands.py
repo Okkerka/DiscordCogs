@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import io
 import logging
 import math
@@ -266,8 +267,9 @@ class AdminCommandsMixin:
             cur_primary = getattr(snap.current, "primary", None) if snap.current is not None else None
             cur_kind = getattr(getattr(cur_primary, "kind", None), "value", None)
             duration_s = None
-            if isinstance(cur_meta, dict) and isinstance(cur_meta.get("duration"), (int, float)):
-                duration_s = cur_meta["duration"]
+            raw_dur = cur_meta.get("duration") if isinstance(cur_meta, Mapping) else None
+            if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+                duration_s = raw_dur
             pos_raw = getattr(snap, "position", None)
             pos_s = round(float(pos_raw), 1) if isinstance(pos_raw, (int, float)) and math.isfinite(pos_raw) else None
             prefetch_task = getattr(session, "_prefetch_task", None)
