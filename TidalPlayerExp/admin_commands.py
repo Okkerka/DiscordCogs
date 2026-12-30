@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 import sys
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from redbot.core import app_commands, commands
@@ -208,7 +208,7 @@ class AdminCommandsMixin:
     @app_commands.default_permissions(administrator=True)
     async def tidalsetup(self, ctx: commands.Context):
         """Configure Tidal, Spotify, and YouTube access (bot owner only)."""
-        await self._reply(ctx, "Setup: doctor, repair, login, logout, status, spotify, spotifylogin, spotifystatus, spotifylogout, youtube.")
+        await self._reply(ctx, "Setup: doctor, stats, repair, login, logout, status, spotify, spotifylogin, spotifystatus, spotifylogout, youtube.")
 
     @tidalsetup.command(name="doctor")
     @commands.is_owner()
@@ -222,6 +222,64 @@ class AdminCommandsMixin:
             managed_deno_version=DENO_VERSION if self.runtime.locate("deno") else None,
         )
         await ctx.send(report.replace("[p]", ctx.clean_prefix))
+
+    @tidalsetup.command(name="stats")
+    @commands.is_owner()
+    @app_commands.describe(action="Pass 'reset' to clear accumulated metrics and recent incidents.")
+    async def tidalsetup_stats(
+        self,
+        ctx: commands.Context,
+        action: Literal["reset"] | None = None,
+    ) -> None:
+        """Show runtime latency, cache/prefetch hit rates, and stuck/in-flight ops."""
+        if action == "reset":
+            self.telemetry.reset()
+            await self._reply(ctx, "Telemetry stats reset.")
+            return
+        sessions = getattr(self.backend, "_sessions", {}) or {}
+        playing = paused = queued = 0
+        for session in tuple(sessions.values()):
+            try:
+                snap = session.snapshot()
+            except Exception:  # noqa: BLE001 - best-effort diagnostic snapshot
+                continue
+            queued += len(snap.queued)
+            if snap.current is not None:
+                if snap.paused:
+                    paused += 1
+                else:
+                    playing += 1
+
+        def _sem_used(sem: Any, limit: int) -> str:
+            val = getattr(sem, "_value", None)
+            if isinstance(val, int):
+                return f"{max(0, limit - val)}/{limit}"
+            return f"?/{limit}"
+
+        tidal_cache = getattr(self.tidal, "_cache", {}) or {}
+        caches = {
+            name: len(tidal_cache[name])
+            for name in ("search", "rec_search", "track", "isrc")
+            if name in tidal_cache
+        }
+        lfm_cache = getattr(self, "_lastfm_similar_cache", None)
+        if lfm_cache is not None:
+            caches["lastfm"] = len(lfm_cache)
+
+        worker = getattr(self.youtube_resolver, "_worker", self.youtube_resolver)
+        runtime_use = {
+            "sessions": len(sessions),
+            "playing": playing,
+            "paused": paused,
+            "queued": queued,
+            "tidal_slots_in_use": _sem_used(getattr(self.tidal, "api_semaphore", None), 4),
+            "ext_slots_in_use": _sem_used(getattr(getattr(self, "_ext_runner", None), "slots", None), 2),
+            "extractor_slots_in_use": _sem_used(getattr(worker, "_slots", None), 2),
+            "batch_slots_in_use": _sem_used(getattr(worker, "_batch_slots", None), 1),
+            "caches": caches,
+        }
+        report = self.telemetry.format_report(runtime_use=runtime_use)
+        await ctx.send(report, allowed_mentions=discord.AllowedMentions.none())
 
     @tidalsetup.command(name="repair")
     @commands.is_owner()

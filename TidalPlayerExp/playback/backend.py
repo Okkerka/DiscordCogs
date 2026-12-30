@@ -13,6 +13,7 @@ import discord
 from .errors import PlaybackUnavailable
 from .interfaces import PlaybackEventSink, SourceResolver
 from .session import NativePlaybackSession
+from .telemetry import PlaybackTelemetry
 
 if TYPE_CHECKING:
     from .ffmpeg import AudioSourceFactory
@@ -44,6 +45,7 @@ class NativePlaybackBackend:
         *,
         connect_timeout: float = 20.0,
         idle_timeout: float = 120.0,
+        telemetry: PlaybackTelemetry | None = None,
     ) -> None:
         self._bot = bot
         self._resolver = resolver
@@ -51,6 +53,7 @@ class NativePlaybackBackend:
         self._sink = sink
         self._connect_timeout = connect_timeout
         self._idle_timeout = idle_timeout
+        self._telemetry = telemetry
         self._sessions: dict[int, NativePlaybackSession] = {}
         self._pending: dict[int, _Connection] = {}
         self._retired: set[NativePlaybackSession] = set()
@@ -172,9 +175,15 @@ class NativePlaybackBackend:
             voice = discord.VoiceClient(client, connectable)
             # Connectable.connect registers this client before awaiting the
             # handshake. Retain its exact identity even if that await is cancelled.
-            created = NativePlaybackSession(
-                guild.id, voice, self._resolver, self._source_factory, self._sink
-            )
+            if self._telemetry is not None:
+                created = NativePlaybackSession(
+                    guild.id, voice, self._resolver, self._source_factory, self._sink,
+                    telemetry=self._telemetry,
+                )
+            else:
+                created = NativePlaybackSession(
+                    guild.id, voice, self._resolver, self._source_factory, self._sink
+                )
             self._retired.add(created)
             return voice
 

@@ -13,6 +13,7 @@ import discord
 from ..playback._tasks import retain_task
 from ..playback.errors import PlaybackUnavailable
 from ..playback.models import PlaybackSnapshot
+from ..playback.telemetry import track_optional
 from ..providers.tidal_handler import (
     log_provider_failure as _log_provider_failure,
 )
@@ -454,24 +455,25 @@ class ControllerLifecycleMixin:
         view = await self._controller_view(guild_id, paused, snapshot=snapshot)
         if interaction is not None:
             try:
-                if interaction.response.is_done():
-                    await self._activate_controller_view_locked(
-                        guild_id,
-                        view,
-                        lambda active_view: interaction.edit_original_response(
-                            view=active_view, allowed_mentions=discord.AllowedMentions.none()
-                        ),
-                        still_current=still_current,
-                    )
-                else:
-                    await self._activate_controller_view_locked(
-                        guild_id,
-                        view,
-                        lambda active_view: interaction.response.edit_message(
-                            view=active_view, allowed_mentions=discord.AllowedMentions.none()
-                        ),
-                        still_current=still_current,
-                    )
+                with track_optional(getattr(self, "telemetry", None), "controller_refresh", "edit"):
+                    if interaction.response.is_done():
+                        await self._activate_controller_view_locked(
+                            guild_id,
+                            view,
+                            lambda active_view: interaction.edit_original_response(
+                                view=active_view, allowed_mentions=discord.AllowedMentions.none()
+                            ),
+                            still_current=still_current,
+                        )
+                    else:
+                        await self._activate_controller_view_locked(
+                            guild_id,
+                            view,
+                            lambda active_view: interaction.response.edit_message(
+                                view=active_view, allowed_mentions=discord.AllowedMentions.none()
+                            ),
+                            still_current=still_current,
+                        )
             except discord.HTTPException:
                 log.debug("Could not refresh the controller panel for guild %s", guild_id)
                 return False
@@ -483,12 +485,13 @@ class ControllerLifecycleMixin:
             return True
         if message is not None:
             try:
-                await self._activate_controller_view_locked(
-                    guild_id,
-                    view,
-                    lambda active_view: message.edit(view=active_view, allowed_mentions=discord.AllowedMentions.none()),
-                    still_current=still_current,
-                )
+                with track_optional(getattr(self, "telemetry", None), "controller_refresh", "edit"):
+                    await self._activate_controller_view_locked(
+                        guild_id,
+                        view,
+                        lambda active_view: message.edit(view=active_view, allowed_mentions=discord.AllowedMentions.none()),
+                        still_current=still_current,
+                    )
             except (discord.NotFound, discord.Forbidden):
                 if self._controller_messages.get(guild_id) is message:
                     self._controller_messages.pop(guild_id, None)

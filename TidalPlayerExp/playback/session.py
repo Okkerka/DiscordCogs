@@ -18,6 +18,7 @@ import discord
 
 from ..domain.models import TrackMeta
 from ._tasks import retain_task, shield_and_retain
+from .telemetry import PlaybackTelemetry, track_optional
 from .errors import PlaybackUnavailable, SourceResolutionError
 from .ffmpeg import AudioSourceFactory
 from .interfaces import PlaybackEventSink, SourceLeases, SourceResolver
@@ -104,6 +105,7 @@ class NativePlaybackSession:
         create_timeout: float = 45.0,
         disconnect_timeout: float = 10.0,
         sink_timeout: float = 10.0,
+        telemetry: PlaybackTelemetry | None = None,
     ) -> None:
         if queue_capacity < 1:
             raise ValueError("Queue capacity must be positive")
@@ -145,6 +147,7 @@ class NativePlaybackSession:
         self._prefetched: tuple[str, Any] | None = None
         self._prefetch_task: asyncio.Task[None] | None = None
         self._prefetch_target_id: str | None = None
+        self._telemetry = telemetry
 
     @property
     def guild_id(self) -> int:
@@ -672,10 +675,15 @@ class NativePlaybackSession:
         if reuse_prefetch and self._prefetched is not None and self._prefetched[0] == entry.entry_id:
             resolved = self._prefetched[1]
             self._prefetched = None
+            if self._telemetry is not None:
+                self._telemetry.incr("prefetch", "hit")
         if resolved is None:
-            resolved = await asyncio.wait_for(
-                self._resolver.resolve(entry.primary), self._resolve_timeout
-            )
+            if self._telemetry is not None:
+                self._telemetry.incr("prefetch", "miss")
+            with track_optional(self._telemetry, "resolve", entry.primary.kind.value):
+                resolved = await asyncio.wait_for(
+                    self._resolver.resolve(entry.primary), self._resolve_timeout
+                )
         resolved = replace(resolved, start_time=entry.start_time, volume=self._volume)
         if resolved.start_delay > 0:
             # YouTube withholds ad-bearing media URLs until the pre-roll
@@ -691,7 +699,8 @@ class NativePlaybackSession:
             asyncio.wait_for(self._factory.create(resolved), self._create_timeout)
         )
         try:
-            audio = await asyncio.shield(creation)
+            with track_optional(self._telemetry, "ffmpeg_create", entry.primary.kind.value):
+                audio = await asyncio.shield(creation)
         except asyncio.CancelledError:
             try:
                 audio = await asyncio.shield(creation)
@@ -792,9 +801,13 @@ class NativePlaybackSession:
                 and self._queue[0].entry_id == target.entry_id
             ):
                 self._prefetched = (target.entry_id, resolved)
+                if self._telemetry is not None:
+                    self._telemetry.incr("prefetch", "stored")
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - speculative prefetch must never disrupt playback
+            if self._telemetry is not None:
+                self._telemetry.incr("prefetch", "failed")
             return
         finally:
             if self._prefetch_task is asyncio.current_task():
@@ -804,29 +817,32 @@ class NativePlaybackSession:
     async def _prepare(
         self, entry: PlaybackEntry
     ) -> tuple[PlaybackEntry, _OwnedAudio] | None:
-        had_prefetched = (
-            self._prefetched is not None and self._prefetched[0] == entry.entry_id
-        )
-        # First attempt may reuse a prefetched ResolvedSource; second attempt forces fresh resolve.
-        for attempt_idx in range(2):
-            try:
-                if not self._owned() or not self._voice_client.is_connected():
-                    return None
-                return await self._create(entry, reuse_prefetch=(attempt_idx == 0))
-            except SourceResolutionError as error:
-                log.warning("Playback preparation failed (%s)", type(error).__name__)
-                if not (attempt_idx == 0 and had_prefetched):
-                    break
-            except Exception as error:  # noqa: BLE001 - retry with fresh resolution, never retain signed errors
-                log.warning("Playback preparation failed (%s)", type(error).__name__)
-        if entry.fallback is not None:
-            try:
-                if not self._owned() or not self._voice_client.is_connected():
-                    return None
-                return await self._create(self._fallback_entry(entry), reuse_prefetch=False)
-            except Exception as error:  # noqa: BLE001
-                log.warning("Playback preparation failed (%s)", type(error).__name__)
-        return None
+        with track_optional(self._telemetry, "track_prepare", entry.primary.kind.value):
+            had_prefetched = (
+                self._prefetched is not None and self._prefetched[0] == entry.entry_id
+            )
+            # First attempt may reuse a prefetched ResolvedSource; second attempt forces fresh resolve.
+            for attempt_idx in range(2):
+                try:
+                    if not self._owned() or not self._voice_client.is_connected():
+                        return None
+                    return await self._create(entry, reuse_prefetch=(attempt_idx == 0))
+                except SourceResolutionError as error:
+                    log.warning("Playback preparation failed (%s)", type(error).__name__)
+                    if not (attempt_idx == 0 and had_prefetched):
+                        break
+                except Exception as error:  # noqa: BLE001 - retry with fresh resolution, never retain signed errors
+                    log.warning("Playback preparation failed (%s)", type(error).__name__)
+            if entry.fallback is not None:
+                if self._telemetry is not None:
+                    self._telemetry.incr("playback", "fallback_used")
+                try:
+                    if not self._owned() or not self._voice_client.is_connected():
+                        return None
+                    return await self._create(self._fallback_entry(entry), reuse_prefetch=False)
+                except Exception as error:  # noqa: BLE001
+                    log.warning("Playback preparation failed (%s)", type(error).__name__)
+            return None
 
     def _after_callback(
         self, generation: int, completion: asyncio.Future[bool]
@@ -926,6 +942,8 @@ class NativePlaybackSession:
                                 self._paused_at = self._started_at
                             self._pause_on_start = False
                     if not failed:
+                        if self._telemetry is not None:
+                            self._telemetry.incr("playback", "started")
                         await self._notify("started", entry, generation)
                         async with self._lock:
                             if self._generation != generation or self._closed:
@@ -974,6 +992,8 @@ class NativePlaybackSession:
                         self._queue.append(repeated)
                         self._queue_cache = None
             if failed:
+                if self._telemetry is not None:
+                    self._telemetry.incr("playback", "failed")
                 await self._notify("failed", entry, generation)
                 previous = None
             else:

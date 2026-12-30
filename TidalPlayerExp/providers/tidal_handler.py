@@ -28,6 +28,7 @@ except ImportError:
 from ..domain.identity import normalize_identity_text, strip_invisible_fillers
 from ..domain.models import PageResult as _PageResult
 from ..domain.normalization import FILTER_REGEX, ensure_aware as _ensure_aware, utc_now as _utc_now
+from ..playback.telemetry import track_optional
 from ._runtime import BoundedBlockingExecutor, await_detached
 from .tokens import TokenService, TokenSnapshot
 
@@ -114,12 +115,13 @@ class TidalHandler:
     __slots__ = (
         "bot", "tokens", "session", "_refresh_task", "api_semaphore",
         "bg_semaphore", "_login_cache", "_login_cache_time", "_last_forced_refresh",
-        "_cache", "_inflight", "_refresh_lock", "_runner",
+        "_cache", "_inflight", "_refresh_lock", "_runner", "_telemetry",
     )
 
-    def __init__(self, bot: Any, tokens: TokenService):
+    def __init__(self, bot: Any, tokens: TokenService, *, telemetry: Any = None):
         self.bot = bot
         self.tokens = tokens
+        self._telemetry = telemetry
         tidal_mod = _tp_attr("tidalapi", tidalapi)
         avail = _tp_attr("TIDALAPI_AVAILABLE", TIDALAPI_AVAILABLE)
         self.session: Optional[Any] = tidal_mod.Session() if avail and tidal_mod is not None else None
@@ -153,16 +155,24 @@ class TidalHandler:
     def _get_cached(self, category: str, key: str) -> Any:
         bucket = self._cache.get(category)
         if bucket is None:
+            if self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
+                self._telemetry.incr("cache", f"{category}_miss")
             return _CACHE_MISS
         entry = bucket.get(key)
         if entry is None:
+            if self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
+                self._telemetry.incr("cache", f"{category}_miss")
             return _CACHE_MISS
         value, expiry = entry
         now = asyncio.get_running_loop().time()
         if now > expiry:
             del bucket[key]
+            if self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
+                self._telemetry.incr("cache", f"{category}_miss")
             return _CACHE_MISS
         bucket.move_to_end(key)
+        if self._telemetry is not None and category in {"search", "rec_search", "track", "isrc"}:
+            self._telemetry.incr("cache", f"{category}_hit")
         return value
 
     def _set_cached(self, category: str, key: str, value: Any, ttl: float) -> None:
@@ -634,9 +644,11 @@ class TidalHandler:
                 return self.session.search(query)
 
             sem = self.bg_semaphore if background else self.api_semaphore
-            result = await self._run_with_backoff(
-                run_search, timeout=10.0, semaphore=sem,
-            )
+            tag = "rec_search" if cache_category == "rec_search" else "search"
+            with track_optional(self._telemetry, "tidal_api", tag):
+                result = await self._run_with_backoff(
+                    run_search, timeout=10.0, semaphore=sem,
+                )
             tracks = self._extract_tracks(result)
             filtered = self._filter_tracks(tracks) if filter_remixes else tracks
             if cache:
@@ -664,7 +676,8 @@ class TidalHandler:
                         return results[0] if results else None
                 return _CACHE_MISS
 
-            res = await self._run_with_backoff(_fetch, timeout=10.0, semaphore=self.api_semaphore)
+            with track_optional(self._telemetry, "tidal_api", "isrc"):
+                res = await self._run_with_backoff(_fetch, timeout=10.0, semaphore=self.api_semaphore)
             if res is _CACHE_MISS:
                 return None
             self._set_cached("isrc", isrc, res, 3600.0 if res else 30.0)
@@ -680,9 +693,10 @@ class TidalHandler:
 
     async def _get_track_uncached(self, track_id: str) -> Optional[Any]:
         try:
-            res = await self._run_with_backoff(
-                lambda: self.session.track(track_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
+            with track_optional(self._telemetry, "tidal_api", "track"):
+                res = await self._run_with_backoff(
+                    lambda: self.session.track(track_id), timeout=10.0, semaphore=self.api_semaphore,
+                )
             self._set_cached("track", track_id, res, 3600.0 if res else 30.0)
             return res
         except asyncio.TimeoutError:
@@ -861,7 +875,8 @@ class TidalHandler:
         max_items = _tp_attr("MAX_ITEMS", MAX_ITEMS)
         if hasattr(container, "items") and callable(container.items):
             try:
-                return await self._paginate_items(container)
+                with track_optional(self._telemetry, "tidal_api", "paginate"):
+                    return await self._paginate_items(container)
             except TypeError as error:
                 log_provider_failure("Tidal", "paginated item fetch", error)
             except Exception as error:

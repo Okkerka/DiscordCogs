@@ -153,6 +153,7 @@ class YouTubeCatalog:
         "retry_after",
         "key_fingerprint",
         "build_lock",
+        "_telemetry",
     )
 
     def __init__(
@@ -167,6 +168,7 @@ class YouTubeCatalog:
         max_items: int,
         get_api_available: Any,
         get_client_cls: Any,
+        telemetry: Any = None,
     ) -> None:
         self.bot = bot
         self._get_http_session = get_http_session
@@ -181,6 +183,7 @@ class YouTubeCatalog:
         self.retry_after: float = 0.0
         self.key_fingerprint: str | None = None
         self.build_lock = asyncio.Lock()
+        self._telemetry = telemetry
 
     def reset(self) -> None:
         self.client = None
@@ -288,6 +291,7 @@ class YouTubeCatalog:
     ) -> Any:
         from ..domain.normalization import YOUTUBE_SKIP_TITLES
         from ..playback.models import SourceKind, SourceReference
+        from ..playback.telemetry import track_optional
         from .tidal_handler import log_provider_failure as _log_provider_failure
         from .youtube_resolver import YouTubeResolver, YouTubeVideoMetadata, parse_youtube_api_duration
 
@@ -296,13 +300,14 @@ class YouTubeCatalog:
         client_cls = self._get_client_cls()
         if await ready_fn():
             try:
-                if isinstance(self.client, client_cls):
-                    response = await self.client.fetch_video(video_id)
-                else:
-                    response = await self._run_tidal_blocking(
-                        self.client.videos().list(part="snippet,contentDetails", id=video_id, maxResults=1).execute,
-                        timeout=15.0,
-                    )
+                with track_optional(self._telemetry, "youtube_metadata", "api"):
+                    if isinstance(self.client, client_cls):
+                        response = await self.client.fetch_video(video_id)
+                    else:
+                        response = await self._run_tidal_blocking(
+                            self.client.videos().list(part="snippet,contentDetails", id=video_id, maxResults=1).execute,
+                            timeout=15.0,
+                        )
                 item = response["items"][0]
                 return to_meta(
                     video_id, item["snippet"],
@@ -313,13 +318,15 @@ class YouTubeCatalog:
             except Exception as error:
                 _log_provider_failure("YouTube", "metadata API", error)
         if getattr(youtube_resolver.fetch_metadata, "__func__", None) is YouTubeResolver.fetch_metadata:
-            oembed = await fetch_youtube_oembed(video_id, session=self._get_http_session())
+            with track_optional(self._telemetry, "youtube_metadata", "oembed"):
+                oembed = await fetch_youtube_oembed(video_id, session=self._get_http_session())
             if oembed is not None:
                 title, author, thumb = oembed
                 if title.casefold() in YOUTUBE_SKIP_TITLES:
                     raise ValueError("Unavailable video")
                 return YouTubeVideoMetadata(video_id, title, author, None, thumb)
-        metadata = await youtube_resolver.fetch_metadata(reference)
+        with track_optional(self._telemetry, "youtube_metadata", "yt_dlp"):
+            metadata = await youtube_resolver.fetch_metadata(reference)
         if metadata.title.casefold() in YOUTUBE_SKIP_TITLES:
             raise ValueError("Unavailable video")
         return metadata

@@ -71,6 +71,10 @@ The bot needs Connect and Speak permissions. Playback controls require you to be
 in its voice channel. `setup doctor` is owner-only and checks local versions,
 voice readiness, FFmpeg features, YouTube dependencies, cached TIDAL login state,
 and voice ownership. It does not connect, fetch media, or revalidate credentials.
+`setup stats [reset]` (owner-only) reports in-memory runtime analytics: live
+in-flight/stuck operations, per-stage p50/p95/max latencies, cache and prefetch
+hit rates, FFmpeg copy/encode counts, worker slot usage, and recent slow,
+timeout, or error incidents (never logging URLs, tokens, or raw exceptions).
 
 If voice connects but a track is skipped, run `setup doctor` immediately
 after the failure, without reloading. `FFmpeg last failure` gives the most recent
@@ -242,7 +246,7 @@ keep the old `tplay`, `tqueue`, `tsearch`, `tnowplaying`, `tpl`, or `tidalsetup`
 | `autoplay [on/off]` | Show/set automatic TIDAL recommendations; requires Manage Server. |
 | `tidalsearch <query>` | Choose from TIDAL search results. |
 | `tplaylist list/create/add/remove/play` | Manage the owner's TIDAL playlists (bot owner only). |
-| `setup` | Provider login/configuration, doctor, repair and status (bot owner only). |
+| `setup` | Provider login/configuration, doctor, stats, repair and status (bot owner only). |
 | `tfilter`, `tinteractive` | Toggle search filtering/interactive selection; requires Manage Server. |
 | `musichelp` | Show compact usage guidance. |
 

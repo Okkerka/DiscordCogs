@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..playback.errors import PlaybackUnavailable, SourceResolutionError
+from ..playback.telemetry import PlaybackTelemetry, track_optional
 
 MIN_YT_DLP_VERSION = "2026.8.19"
 _VERSION_RE = re.compile(r"(\d+(?:\.\d+)*)")
@@ -194,10 +195,12 @@ class SubprocessExtractorWorker:
         process_factory: ProcessFactory | None = None,
         deno_locator: Callable[[], str] | None = None,
         yt_dlp_locator: Callable[[], str] | None = None,
+        telemetry: PlaybackTelemetry | None = None,
     ) -> None:
         self._process_factory = process_factory or asyncio.create_subprocess_exec
         self._deno_locator = deno_locator or _deno_path
         self._yt_dlp_locator = yt_dlp_locator or _yt_dlp_root
+        self._telemetry = telemetry
         self._dependency_root_cache: str | None = None
         self._deno_cache: str | None = None
         self._deno_cache_at: float = 0.0
@@ -434,25 +437,26 @@ class SubprocessExtractorWorker:
         batch_acquired = False
 
         try:
-            async with asyncio.timeout(deadline):
-                if batch:
-                    await self._batch_slots.acquire()
-                    batch_acquired = True
-                await self._slots.acquire()
-                slot_acquired = True
-                try:
-                    child = await self._spawn(args)
-                except _SpawnCancelled:
-                    # Late factory/registration owns the slot. Let asyncio.timeout
-                    # translate timeout-induced cancellation while preserving an
-                    # external caller cancellation via task.uncancel().
-                    slot_handed_off = True
-                    raise
-                output = await self._read_stdout(child, ceiling)
-                returncode = await child.wait()
-                if returncode != 0:
-                    raise RuntimeError
-                return output
+            with track_optional(self._telemetry, "extractor_child", "batch" if batch else "single"):
+                async with asyncio.timeout(deadline):
+                    if batch:
+                        await self._batch_slots.acquire()
+                        batch_acquired = True
+                    await self._slots.acquire()
+                    slot_acquired = True
+                    try:
+                        child = await self._spawn(args)
+                    except _SpawnCancelled:
+                        # Late factory/registration owns the slot. Let asyncio.timeout
+                        # translate timeout-induced cancellation while preserving an
+                        # external caller cancellation via task.uncancel().
+                        slot_handed_off = True
+                        raise
+                    output = await self._read_stdout(child, ceiling)
+                    returncode = await child.wait()
+                    if returncode != 0:
+                        raise RuntimeError
+                    return output
         except asyncio.TimeoutError:
             raise PlaybackUnavailable() from None
         except _SpawnedAfterClose as error:

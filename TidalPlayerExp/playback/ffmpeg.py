@@ -26,6 +26,7 @@ from discord import oggparse
 
 from ..domain.media_hosts import LOOPBACK, PUBLIC, classify_media_host, has_control_char, validate_media_url
 from ._tasks import retain_task
+from .telemetry import PlaybackTelemetry, track_optional
 from .errors import PlaybackStartError, PlaybackUnavailable
 from .models import ResolvedSource
 
@@ -552,10 +553,12 @@ class FFmpegSourceFactory:
         locator: Callable[[], str] | None = None,
         probe: Callable[[Sequence[str], float], bytes] | None = None,
         spawn: Callable[..., _ChildProcess] | None = None,
+        telemetry: PlaybackTelemetry | None = None,
     ) -> None:
         self._locator = locator or _default_locator
         self._probe = probe or _default_probe
         self._spawn = spawn or _default_spawn
+        self._telemetry = telemetry
         self._capability_task: asyncio.Task[FFmpegCapability] | None = None
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -861,12 +864,15 @@ class FFmpegSourceFactory:
         if not capability.passthrough or (not copied and not capability.libopus):
             raise PlaybackUnavailable()
 
+        if self._telemetry is not None:
+            self._telemetry.incr("ffmpeg_mode", "copy" if copied else "encode")
         audio = await self._construct(capability, source, copied=copied)
 
         invalid_duration = False
         failed = False
         try:
-            await self._prime(audio)
+            with track_optional(self._telemetry, "ffmpeg_prime", "copy" if copied else "encode"):
+                await self._prime(audio)
         except asyncio.CancelledError:
             raise
         except _InvalidPacketDuration:
@@ -880,10 +886,13 @@ class FFmpegSourceFactory:
                 raise PlaybackUnavailable()
             if not capability.libopus:
                 raise PlaybackUnavailable()
+            if self._telemetry is not None:
+                self._telemetry.incr("ffmpeg_mode", "retry_encode")
             retry = await self._construct(capability, source, copied=False)
             retry_failed = False
             try:
-                await self._prime(retry)
+                with track_optional(self._telemetry, "ffmpeg_prime", "retry_encode"):
+                    await self._prime(retry)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - retry errors are sanitized below

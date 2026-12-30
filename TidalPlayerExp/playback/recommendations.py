@@ -20,6 +20,7 @@ from ..providers.tidal_handler import (
 )
 from .models import PlaybackEntry, SourceKind
 from .interfaces import PlaybackSession
+from .telemetry import track_optional
 
 log = logging.getLogger("red.tidalplayerexp")
 
@@ -133,6 +134,7 @@ class RecommendationsMixin:
         if not api_key or not artist or not title:
             return []
 
+        telemetry = getattr(self, "telemetry", None)
         cache = getattr(self, "_lastfm_similar_cache", None)
         cache_key = (normalize_identity_text(artist), normalize_identity_text(title))
         now = asyncio.get_running_loop().time()
@@ -142,9 +144,13 @@ class RecommendationsMixin:
                 cached_pairs, cached_limit, expires_at = cached
                 if now <= expires_at and cached_limit >= limit:
                     cache.move_to_end(cache_key)
+                    if telemetry is not None:
+                        telemetry.incr("cache", "lastfm_hit")
                     return list(cached_pairs[:limit])
                 if now > expires_at:
                     cache.pop(cache_key, None)
+        if telemetry is not None:
+            telemetry.incr("cache", "lastfm_miss")
 
         params = {
             "method": "track.getsimilar", "artist": artist, "track": title,
@@ -211,7 +217,8 @@ class RecommendationsMixin:
     async def _radio_candidates(self, guild_id: int, meta: TrackMeta) -> List[Any]:
         """Resolve Last.fm similar tracks without starving foreground Tidal work."""
         async with self._recommendation_lookup_slots:
-            return await self._radio_candidates_limited(guild_id, meta)
+            with track_optional(getattr(self, "telemetry", None), "recommendations", "radio"):
+                return await self._radio_candidates_limited(guild_id, meta)
 
     async def _radio_candidates_limited(self, guild_id: int, meta: TrackMeta) -> List[Any]:
         """Resolve one background recommendation workload to Tidal catalog tracks."""
