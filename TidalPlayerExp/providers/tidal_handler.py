@@ -219,6 +219,8 @@ class TidalHandler:
         """Share one in-flight provider request between equivalent callers."""
         inflight_key = (category, key)
         task = self._inflight.get(inflight_key)
+        if self._telemetry is not None:
+            self._telemetry.incr("cache", "coalesce_hit" if task is not None else "coalesce_miss")
         if task is None:
             task = asyncio.create_task(operation(), name=f"tidalplayer-{category}")
             self._inflight[inflight_key] = task
@@ -288,6 +290,9 @@ class TidalHandler:
                 if is_unauthorized:
                     if not retried_after_401 and attempt < RATELIMIT_MAX_RETRIES - 1:
                         retried_after_401 = True
+                        if self._telemetry is not None:
+                            self._telemetry.incr("tidal_retry", "auth_401")
+                            self._telemetry.record_event("tidal", "auth_401_retry", outcome="warning")
                         log.warning("Encountered 401 Unauthorized from Tidal API. Attempting token refresh...")
                         refreshed = await self.refresh_tokens(force=True)
                         if refreshed:
@@ -308,6 +313,11 @@ class TidalHandler:
                     )
                 if is_ratelimit and attempt < RATELIMIT_MAX_RETRIES - 1:
                     wait = min(delay, RATELIMIT_BACKOFF_MAX)
+                    if self._telemetry is not None:
+                        self._telemetry.incr("tidal_retry", "rate_limited")
+                        self._telemetry.record_event(
+                            "tidal", "rate_limited", outcome="warning", detail=f"attempt_{attempt + 1}"
+                        )
                     log.warning(f"Rate limited by Tidal, retrying in {wait:.1f}s (attempt {attempt + 1})")
                     await asyncio.sleep(wait)
                     delay *= 2
@@ -407,7 +417,8 @@ class TidalHandler:
                         raise RuntimeError("Tidal rejected the token refresh")
                     return self._session_token_snapshot(session)
 
-                snapshot = await self._run_blocking(_refresh, timeout=15.0)
+                with track_optional(self._telemetry, "tidal_api", "token_refresh"):
+                    snapshot = await self._run_blocking(_refresh, timeout=15.0)
                 if self.session is not session:
                     return False
                 replace_task = asyncio.create_task(self.tokens.replace(snapshot))
@@ -420,9 +431,15 @@ class TidalHandler:
                 self._login_cache_time = asyncio.get_running_loop().time()
                 self._last_forced_refresh = self._login_cache_time
                 succeeded = True
+                if self._telemetry is not None:
+                    self._telemetry.record_event("tidal", "token_refresh", outcome="ok")
                 log.info("Tidal tokens refreshed successfully")
                 return True
             except Exception as error:
+                if self._telemetry is not None:
+                    self._telemetry.record_event(
+                        "tidal", "token_refresh", outcome="error", detail=type(error).__name__
+                    )
                 log_provider_failure("Tidal", "token refresh", error)
                 return False
             finally:
@@ -715,9 +732,10 @@ class TidalHandler:
 
     async def _get_video_uncached(self, video_id: str) -> Optional[Any]:
         try:
-            res = await self._run_with_backoff(
-                lambda: self.session.video(video_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
+            with track_optional(self._telemetry, "tidal_api", "video"):
+                res = await self._run_with_backoff(
+                    lambda: self.session.video(video_id), timeout=10.0, semaphore=self.api_semaphore,
+                )
             self._set_cached("video", video_id, res, 3600.0 if res else 30.0)
             return res
         except Exception as error:
@@ -731,9 +749,10 @@ class TidalHandler:
 
     async def _get_album_uncached(self, album_id: str) -> Optional[Any]:
         try:
-            res = await self._run_with_backoff(
-                lambda: self.session.album(album_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
+            with track_optional(self._telemetry, "tidal_api", "album"):
+                res = await self._run_with_backoff(
+                    lambda: self.session.album(album_id), timeout=10.0, semaphore=self.api_semaphore,
+                )
             self._set_cached("album", album_id, res, 1800.0 if res else 30.0)
             return res
         except Exception as error:
@@ -747,9 +766,10 @@ class TidalHandler:
 
     async def _get_playlist_uncached(self, playlist_id: str) -> Optional[Any]:
         try:
-            res = await self._run_with_backoff(
-                lambda: self.session.playlist(playlist_id), timeout=10.0, semaphore=self.api_semaphore,
-            )
+            with track_optional(self._telemetry, "tidal_api", "playlist"):
+                res = await self._run_with_backoff(
+                    lambda: self.session.playlist(playlist_id), timeout=10.0, semaphore=self.api_semaphore,
+                )
             self._set_cached("playlist", playlist_id, res, 300.0 if res else 30.0)
             return res
         except Exception as error:
@@ -766,16 +786,18 @@ class TidalHandler:
         mix_error: Exception | None = None
         if hasattr(self.session, "mix_v2"):
             try:
-                res = await self._run_with_backoff(
-                    lambda: self.session.mix_v2(mix_id), timeout=10.0, semaphore=self.api_semaphore,
-                )
+                with track_optional(self._telemetry, "tidal_api", "mix"):
+                    res = await self._run_with_backoff(
+                        lambda: self.session.mix_v2(mix_id), timeout=10.0, semaphore=self.api_semaphore,
+                    )
             except Exception as error:
                 mix_error = error
         if not res and hasattr(self.session, "mix"):
             try:
-                res = await self._run_with_backoff(
-                    lambda: self.session.mix(mix_id), timeout=10.0, semaphore=self.api_semaphore,
-                )
+                with track_optional(self._telemetry, "tidal_api", "mix"):
+                    res = await self._run_with_backoff(
+                        lambda: self.session.mix(mix_id), timeout=10.0, semaphore=self.api_semaphore,
+                    )
             except Exception as error:
                 mix_error = error
         if not res and mix_error is not None:

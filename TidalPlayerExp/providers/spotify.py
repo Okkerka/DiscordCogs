@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlsplit
 
+from ..playback.telemetry import track_optional
 from .tidal_handler import log_provider_failure as _log_provider_failure
 
 log = logging.getLogger("red.tidalplayerexp")
@@ -43,6 +44,7 @@ class SpotifyProvider:
         "_login_ttl",
         "_login_error_cls",
         "_get_runtime",
+        "_telemetry",
         "client",
         "auth_manager",
         "refresh_token",
@@ -65,6 +67,7 @@ class SpotifyProvider:
         login_ttl: float,
         login_error_cls: type[Exception],
         get_runtime: Callable[[], dict[str, Any]],
+        telemetry: Any = None,
     ) -> None:
         self.bot = bot
         self._run_blocking = run_blocking
@@ -74,6 +77,7 @@ class SpotifyProvider:
         self._login_ttl = login_ttl
         self._login_error_cls = login_error_cls
         self._get_runtime = get_runtime
+        self._telemetry = telemetry
         self.client: Any | None = None
         self.auth_manager: Any | None = None
         self.refresh_token: str | None = None
@@ -408,10 +412,11 @@ class SpotifyProvider:
             oauth = self.auth_manager
         if client is None:
             raise RuntimeError("Spotify client is unavailable")
-        result = await self._run_blocking(
-            lambda: operation(client),
-            timeout=timeout,
-        )
+        with track_optional(self._telemetry, "spotify_api", "call"):
+            result = await self._run_blocking(
+                lambda: operation(client),
+                timeout=timeout,
+            )
 
         if oauth is not None:
             try:
@@ -456,80 +461,81 @@ class SpotifyProvider:
         fields = "items(item(name,artists(name),external_ids,duration_ms)),next,total"
         if self._is_closing() or (cancel is not None and cancel.is_set()):
             return []
-        first = await run_op(
-            lambda client: client.playlist_items(playlist_id, limit=100, offset=0, fields=fields),
-            timeout=20.0,
-        )
-        if not isinstance(first, dict):
-            return []
-        page = first.get("items")
-        if not isinstance(page, list) or not page:
-            return []
-        all_items.extend(
-            item for item in page
-            if isinstance(item, dict) and (item.get("item") or item.get("track"))
-        )
-        next_url = first.get("next")
-        if not isinstance(next_url, str) or not next_url:
-            return all_items[:self._max_items]
-        total = first.get("total")
-        if isinstance(total, int) and not isinstance(total, bool) and total > len(page):
-            offsets = list(range(len(page), min(total, self._max_items), 100))
-            for start in range(0, len(offsets), 2):
-                if self._is_closing() or (cancel is not None and cancel.is_set()):
-                    break
-                batch_offsets = offsets[start:start + 2]
-                try:
-                    async with asyncio.TaskGroup() as tg:
-                        tasks = [
-                            tg.create_task(run_op(
-                                lambda client, o=off: client.playlist_items(
-                                    playlist_id, limit=100, offset=o, fields=fields,
-                                ),
-                                timeout=20.0,
-                            ))
-                            for off in batch_offsets
-                        ]
-                    pages = [task.result() for task in tasks]
-                except ExceptionGroup as group:
-                    raise group.exceptions[0] from None
-                for resp in pages:
-                    if not isinstance(resp, dict):
-                        continue
-                    items = resp.get("items")
-                    if not isinstance(items, list):
-                        continue
-                    all_items.extend(
-                        item for item in items
-                        if isinstance(item, dict) and (item.get("item") or item.get("track"))
-                    )
-            return all_items[:self._max_items]
-        seen_next.add(next_url)
-        offset = len(page)
-        while offset < self._max_items:
-            if self._is_closing() or (cancel is not None and cancel.is_set()):
-                break
-            resp = await run_op(
-                lambda client, o=offset: client.playlist_items(
-                    playlist_id, limit=100, offset=o, fields=fields,
-                ),
+        with track_optional(self._telemetry, "spotify_api", "playlist"):
+            first = await run_op(
+                lambda client: client.playlist_items(playlist_id, limit=100, offset=0, fields=fields),
                 timeout=20.0,
             )
-            if not isinstance(resp, dict):
-                break
-            page = resp.get("items")
+            if not isinstance(first, dict):
+                return []
+            page = first.get("items")
             if not isinstance(page, list) or not page:
-                break
+                return []
             all_items.extend(
                 item for item in page
                 if isinstance(item, dict) and (item.get("item") or item.get("track"))
             )
-            next_url = resp.get("next")
-            if not isinstance(next_url, str) or not next_url or next_url in seen_next:
-                break
+            next_url = first.get("next")
+            if not isinstance(next_url, str) or not next_url:
+                return all_items[:self._max_items]
+            total = first.get("total")
+            if isinstance(total, int) and not isinstance(total, bool) and total > len(page):
+                offsets = list(range(len(page), min(total, self._max_items), 100))
+                for start in range(0, len(offsets), 2):
+                    if self._is_closing() or (cancel is not None and cancel.is_set()):
+                        break
+                    batch_offsets = offsets[start:start + 2]
+                    try:
+                        async with asyncio.TaskGroup() as tg:
+                            tasks = [
+                                tg.create_task(run_op(
+                                    lambda client, o=off: client.playlist_items(
+                                        playlist_id, limit=100, offset=o, fields=fields,
+                                    ),
+                                    timeout=20.0,
+                                ))
+                                for off in batch_offsets
+                            ]
+                        pages = [task.result() for task in tasks]
+                    except ExceptionGroup as group:
+                        raise group.exceptions[0] from None
+                    for resp in pages:
+                        if not isinstance(resp, dict):
+                            continue
+                        items = resp.get("items")
+                        if not isinstance(items, list):
+                            continue
+                        all_items.extend(
+                            item for item in items
+                            if isinstance(item, dict) and (item.get("item") or item.get("track"))
+                        )
+                return all_items[:self._max_items]
             seen_next.add(next_url)
-            offset += len(page)
-        return all_items[:self._max_items]
+            offset = len(page)
+            while offset < self._max_items:
+                if self._is_closing() or (cancel is not None and cancel.is_set()):
+                    break
+                resp = await run_op(
+                    lambda client, o=offset: client.playlist_items(
+                        playlist_id, limit=100, offset=o, fields=fields,
+                    ),
+                    timeout=20.0,
+                )
+                if not isinstance(resp, dict):
+                    break
+                page = resp.get("items")
+                if not isinstance(page, list) or not page:
+                    break
+                all_items.extend(
+                    item for item in page
+                    if isinstance(item, dict) and (item.get("item") or item.get("track"))
+                )
+                next_url = resp.get("next")
+                if not isinstance(next_url, str) or not next_url or next_url in seen_next:
+                    break
+                seen_next.add(next_url)
+                offset += len(page)
+            return all_items[:self._max_items]
 
     async def fetch_album_tracks(
         self,
@@ -543,43 +549,44 @@ class SpotifyProvider:
         all_items: list[Any] = []
         album_name = album_id
         try:
-            alb = album_meta if album_meta is not None else await run_op(
-                lambda client: client.album(album_id),
-                timeout=15.0,
-            )
-            if not isinstance(alb, dict):
-                return [], album_name
-            album_name = alb.get("name") or album_id
-            tracks = alb.get("tracks", {})
-            if not isinstance(tracks, dict):
-                return [], album_name
-            page = tracks.get("items")
-            if not isinstance(page, list):
-                return [], album_name
-            all_items.extend(item for item in page if isinstance(item, dict))
-            resp = tracks
-            next_url = resp.get("next")
-            seen_next_urls: set[str] = set()
-            while (
-                isinstance(next_url, str)
-                and next_url
-                and next_url not in seen_next_urls
-                and len(all_items) < self._max_items
-            ):
-                if self._is_closing() or (cancel is not None and cancel.is_set()):
-                    break
-                seen_next_urls.add(next_url)
-                resp = await run_op(
-                    lambda client, r=resp: client.next(r),
-                    timeout=20.0,
+            with track_optional(self._telemetry, "spotify_api", "album"):
+                alb = album_meta if album_meta is not None else await run_op(
+                    lambda client: client.album(album_id),
+                    timeout=15.0,
                 )
-                if not isinstance(resp, dict):
-                    break
-                page = resp.get("items")
+                if not isinstance(alb, dict):
+                    return [], album_name
+                album_name = alb.get("name") or album_id
+                tracks = alb.get("tracks", {})
+                if not isinstance(tracks, dict):
+                    return [], album_name
+                page = tracks.get("items")
                 if not isinstance(page, list):
-                    break
+                    return [], album_name
                 all_items.extend(item for item in page if isinstance(item, dict))
+                resp = tracks
                 next_url = resp.get("next")
+                seen_next_urls: set[str] = set()
+                while (
+                    isinstance(next_url, str)
+                    and next_url
+                    and next_url not in seen_next_urls
+                    and len(all_items) < self._max_items
+                ):
+                    if self._is_closing() or (cancel is not None and cancel.is_set()):
+                        break
+                    seen_next_urls.add(next_url)
+                    resp = await run_op(
+                        lambda client, r=resp: client.next(r),
+                        timeout=20.0,
+                    )
+                    if not isinstance(resp, dict):
+                        break
+                    page = resp.get("items")
+                    if not isinstance(page, list):
+                        break
+                    all_items.extend(item for item in page if isinstance(item, dict))
+                    next_url = resp.get("next")
         except asyncio.CancelledError:
             raise
         except Exception as error:

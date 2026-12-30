@@ -11,6 +11,7 @@ from ..domain.models import TrackMeta
 from ..domain.normalization import validate_search_query
 from ..playback.errors import PlaybackUnavailable, SourceResolutionError
 from ..playback.models import SourceKind, SourceReference
+from ..playback.telemetry import track_optional
 from .public_audio import PublicAudioResolver
 from .youtube_resolver import (
     YOUTUBE_METADATA_TEMPLATE,
@@ -105,13 +106,14 @@ async def search_provider(
     except Exception:  # noqa: BLE001 - dependency validation errors are transient unavailability
         raise PlaybackUnavailable() from None
     try:
-        output = await worker.run_child(args, deadline=_SEARCH_DEADLINE, ceiling=_SEARCH_OUTPUT_LIMIT)
-        payload = _one_document(output)
-        if payload is None:
-            return None
-        if platform == "youtube":
-            return _youtube_result(payload)
-        return _soundcloud_result(payload)
+        with track_optional(getattr(worker, "_telemetry", None), "provider_search", platform):
+            output = await worker.run_child(args, deadline=_SEARCH_DEADLINE, ceiling=_SEARCH_OUTPUT_LIMIT)
+            payload = _one_document(output)
+            if payload is None:
+                return None
+            if platform == "youtube":
+                return _youtube_result(payload)
+            return _soundcloud_result(payload)
     except asyncio.CancelledError:
         raise
     except PlaybackUnavailable:

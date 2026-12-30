@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from TidalPlayerExp.playback.ffmpeg import FFmpegSourceFactory
 from TidalPlayerExp.playback.models import PlaybackEntry, ResolvedSource, SourceKind, SourceReference
 from TidalPlayerExp.playback.session import NativePlaybackSession
 from TidalPlayerExp.playback.telemetry import PlaybackTelemetry, _REPORT_CHAR_LIMIT
+from TidalPlayerExp.providers.search import search_provider
+from TidalPlayerExp.providers.spotify import SpotifyProvider
 
 
 def test_telemetry_percentiles_outcomes_stuck_and_reset(caplog) -> None:
@@ -212,3 +216,249 @@ async def test_session_and_tidal_handler_emit_telemetry(cog) -> None:
     await cog.tidalsetup_stats(ctx, action="reset")
     assert "reset" in ctx.send.await_args.args[0].lower()
     assert tel.stage_summary() == []
+
+
+def test_telemetry_histograms_timeline_events_loop_lag_and_health_flags() -> None:
+    clock_now = [1000.0]
+    wall_now = [1_700_000_000.0]
+    tel = PlaybackTelemetry(clock=lambda: clock_now[0], wall_clock=lambda: wall_now[0])
+
+    for ms in (10, 80, 300, 1500, 6000):
+        tel.observe("tidal_api", "search", ms / 1000.0, slow_threshold=5.0)
+    tel.observe("tidal_api", "search", 10.0, outcome="timeout", detail="TimeoutError", slow_threshold=5.0)
+    tel.observe("command", "play", 0.25)
+    tel.incr("playback", "started", 2)
+    tel.incr("playback", "failed", 1)
+    tel.incr("prefetch", "hit", 1)
+    tel.incr("prefetch", "miss", 5)
+    tel.incr("cache", "coalesce_hit", 3)
+    tel.incr("cache", "coalesce_miss", 1)
+
+    tel.record_event("voice", "connected", detail="https://secret.invalid/?token=LEAK99")
+    tel.record_loop_lag(0.02)
+    tel.record_loop_lag(0.15)
+    tel.record_loop_lag(0.65)
+
+    stages = {(s["stage"], s["tag"]): s for s in tel.stage_summary()}
+    search = stages[("tidal_api", "search")]
+    assert search["min_ms"] == 10.0
+    assert search["p50_ms"] > 0
+    assert search["p90_ms"] >= search["p50_ms"]
+    assert search["p95_ms"] >= search["p90_ms"]
+    assert search["p99_ms"] >= search["p95_ms"]
+    assert search["max_ms"] == 10000.0
+    assert search["timeouts"] == 1
+    assert search["last_error_type"] == "TimeoutError"
+    assert search["histogram"]["<=50ms"] == 1
+    assert search["histogram"]["<=100ms"] == 1
+    assert search["histogram"]["<=500ms"] == 1
+    assert search["histogram"]["<=2s"] == 1
+    assert search["histogram"]["<=10s"] == 2
+
+    rates = tel.hit_rates()
+    assert rates["coalesce"]["hit_rate_pct"] == 75.0
+    assert rates["prefetch"]["hit_rate_pct"] == 16.7
+
+    timeline = tel.timeline_summary()
+    assert len(timeline) == 1
+    assert timeline[0]["commands"] == 1
+    assert timeline[0]["tracks_started"] == 2
+    assert timeline[0]["tracks_failed"] == 1
+    assert timeline[0]["timeouts"] == 1
+
+    lag = tel.loop_lag_summary()
+    assert lag["samples"] == 3
+    assert lag["spikes_over_100ms"] == 2
+    assert lag["spikes_over_500ms"] == 1
+
+    events = tel.recent_events()
+    assert len(events) == 1
+    assert "LEAK99" not in events[0]["detail"]
+    assert "secret.invalid" not in events[0]["detail"]
+
+    with tel.track("resolve", "youtube", slow_threshold=1.0):
+        clock_now[0] += 2.0
+        flags = tel.compute_health_flags(
+            runtime_use={
+                "ffmpeg_last_failure": "prime_timeout (exit=-1)",
+                "retired_sessions": 2,
+            },
+            diagnostics=["DAVE: 0.2.1 (incompatible with discord.py 2.7.1)"],
+            sessions=[{"session_index": 1, "voice_latency_ms": 310.0}],
+        )
+        codes = {f["code"] for f in flags}
+        assert {
+            "stuck_operation",
+            "dependency_issue",
+            "stage_timeouts",
+            "high_error_rate",
+            "high_latency_p95",
+            "event_loop_lag",
+            "ffmpeg_last_failure",
+            "retired_sessions",
+            "high_voice_latency",
+            "low_prefetch_hit_rate",
+        } <= codes
+
+        filename, raw, payload = tel.export_json(
+            runtime_use={"ffmpeg_last_failure": "prime_timeout (exit=-1)", "retired_sessions": 2},
+            diagnostics=["DAVE: 0.2.1 (incompatible with discord.py 2.7.1)"],
+            sessions=[{"session_index": 1, "voice_latency_ms": 310.0}],
+        )
+        assert filename.startswith("tidalplayerexp-analytics-") and filename.endswith(".json")
+        decoded = json.loads(raw.decode("utf-8"))
+        assert decoded["schema_version"] == 1
+        assert decoded["health_flags"] == payload["health_flags"]
+        assert "LEAK99" not in raw.decode("utf-8")
+
+    tel.reset()
+    assert tel.recent_events() == []
+    assert tel.timeline_summary() == []
+    assert tel.loop_lag_summary()["samples"] == 0
+
+
+@pytest.mark.asyncio
+async def test_setup_stats_export_attaches_sanitized_json_file(cog, monkeypatch) -> None:
+    tel = cog.telemetry
+    tel.reset()
+    tel.observe("resolve", "tidal", 0.12)
+    tel.record_event("playback", "track_started", detail="tidal")
+    tel.record_loop_lag(0.015)
+
+    async def fake_diagnostics(*_args, **_kwargs):
+        return "Python: 3.11.18\nDAVE: 0.1.7 (ready)"
+
+    import TidalPlayerExp.admin_commands as admin_mod
+    import TidalPlayerExp.playback.diagnostics as diag_mod
+
+    class _FileStub:
+        def __init__(self, fp, filename=None):
+            self.fp = fp
+            self.filename = filename
+
+    monkeypatch.setattr(admin_mod.discord, "File", _FileStub, raising=False)
+    monkeypatch.setattr(diag_mod, "collect_diagnostics", fake_diagnostics)
+
+    ctx = SimpleNamespace(send=AsyncMock(), interaction=None)
+    await cog.tidalsetup_stats(ctx, action="export")
+
+    ctx.send.assert_awaited_once()
+    kwargs = ctx.send.await_args.kwargs
+    sent_file = kwargs["file"]
+    assert sent_file.filename.startswith("tidalplayerexp-analytics-")
+    assert sent_file.filename.endswith(".json")
+    raw = sent_file.fp.read()
+    data = json.loads(raw.decode("utf-8"))
+    for key in (
+        "schema_version",
+        "generated_at_utc",
+        "uptime_seconds",
+        "health_flags",
+        "diagnostics",
+        "runtime",
+        "loop_lag",
+        "sessions",
+        "active_operations",
+        "hit_rates",
+        "stages",
+        "counters",
+        "timeline_minutes",
+        "recent_incidents",
+        "recent_events",
+    ):
+        assert key in data
+    assert "Python: 3.11.18" in data["diagnostics"]
+    assert "process" in data["runtime"]
+    assert data["loop_lag"]["samples"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cog_command_error_with_none_self_does_not_fail(cog) -> None:
+    ctx = SimpleNamespace(command=SimpleNamespace(name="play"), send=AsyncMock())
+    await type(cog).cog_command_error(None, ctx, RuntimeError("boom"))
+    ctx.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cog_load_and_unload_manage_loop_lag_task(cog, monkeypatch) -> None:
+    import sys
+    from unittest.mock import MagicMock
+
+    module = sys.modules[type(cog).__module__]
+    monkeypatch.setattr(module, "initialize_voice_runtime", lambda: None)
+    monkeypatch.setattr(module, "PlayerControllerView", MagicMock())
+    cog._migrate_config = AsyncMock()
+    cog.tokens.restore = AsyncMock(return_value=None)
+    cog.bot.wait_until_ready = asyncio.Event().wait
+
+    try:
+        await cog.cog_load()
+        assert cog._loop_lag_task is not None
+        assert not cog._loop_lag_task.done()
+        assert cog._loop_lag_task not in cog._tasks
+    finally:
+        await cog.cog_unload()
+    assert cog._loop_lag_task is None
+
+
+@pytest.mark.asyncio
+async def test_new_provider_and_ffmpeg_telemetry_hooks(cog) -> None:
+    tel = cog.telemetry
+    tel.reset()
+
+    # FFmpegSourceFactory._record_failure
+    factory = FFmpegSourceFactory(telemetry=tel)
+    factory._record_failure("prime_timeout (exit=-1)")
+    assert tel.counters().get(("ffmpeg_failure", "prime_timeout")) == 1
+    assert any(ev["category"] == "ffmpeg" and ev["action"] == "prime_timeout" for ev in tel.recent_events())
+
+    # TidalHandler._coalesce hit/miss
+    gate = asyncio.Event()
+
+    async def slow_op():
+        await gate.wait()
+        return "ok"
+
+    t1 = asyncio.create_task(cog.tidal._coalesce("track", "t1", slow_op))
+    await asyncio.sleep(0)
+    t2 = asyncio.create_task(cog.tidal._coalesce("track", "t1", slow_op))
+    await asyncio.sleep(0)
+    gate.set()
+    assert await asyncio.gather(t1, t2) == ["ok", "ok"]
+    assert tel.counters().get(("cache", "coalesce_miss")) == 1
+    assert tel.counters().get(("cache", "coalesce_hit")) == 1
+
+    # search_provider timing
+    class _Worker:
+        _telemetry = tel
+
+        async def resolve_dependency_root(self):
+            return None
+
+        def common_args(self, _a, _b):
+            return []
+
+        async def run_child(self, _args, *, deadline, ceiling):
+            return b""
+
+    assert await search_provider(_Worker(), "hello", "youtube") is None
+    assert any(s["stage"] == "provider_search" and s["tag"] == "youtube" for s in tel.stage_summary())
+
+    # SpotifyProvider timing
+    async def run_blocking(fn, timeout=10.0):
+        return fn()
+
+    sp = SpotifyProvider(
+        bot=SimpleNamespace(get_shared_api_tokens=AsyncMock(return_value={})),
+        run_blocking=run_blocking,
+        is_closing=lambda: False,
+        retry_cooldown=10.0,
+        max_items=100,
+        login_ttl=60.0,
+        login_error_cls=RuntimeError,
+        get_runtime=lambda: {"available": False},
+        telemetry=tel,
+    )
+    sp.client = object()
+    assert await sp.run(lambda _c: {"ok": True}, timeout=5.0) == {"ok": True}
+    assert any(s["stage"] == "spotify_api" and s["tag"] == "call" for s in tel.stage_summary())

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
+import math
 import os
 import sys
 from typing import Any, Literal
@@ -16,6 +18,7 @@ from .domain.matching import select_best_tidal_track
 from .domain.normalization import ISRC_PATTERN
 from .playback.requests import playback_request
 from .playback.runtime_repair import DENO_VERSION, RuntimeRepairError
+from .playback.telemetry import collect_process_metrics
 from .providers.tidal_handler import log_provider_failure as _log_provider_failure
 from .ui.display import escape_display
 from .ui.embeds import (
@@ -223,32 +226,68 @@ class AdminCommandsMixin:
         )
         await ctx.send(report.replace("[p]", ctx.clean_prefix))
 
-    @tidalsetup.command(name="stats")
-    @commands.is_owner()
-    @app_commands.describe(action="Pass 'reset' to clear accumulated metrics and recent incidents.")
-    async def tidalsetup_stats(
-        self,
-        ctx: commands.Context,
-        action: Literal["reset"] | None = None,
-    ) -> None:
-        """Show runtime latency, cache/prefetch hit rates, and stuck/in-flight ops."""
-        if action == "reset":
-            self.telemetry.reset()
-            await self._reply(ctx, "Telemetry stats reset.")
-            return
+    def _collect_telemetry_context(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Gather anonymized runtime USE metrics and per-session snapshots."""
         sessions = getattr(self.backend, "_sessions", {}) or {}
         playing = paused = queued = 0
-        for session in tuple(sessions.values()):
+        sessions_info: list[dict[str, Any]] = []
+        autoplay_cache = getattr(self, "_autoplay_cache", {}) or {}
+        for idx, (gid, session) in enumerate(tuple(sessions.items()), start=1):
             try:
                 snap = session.snapshot()
             except Exception:  # noqa: BLE001 - best-effort diagnostic snapshot
                 continue
-            queued += len(snap.queued)
+            q_len = len(snap.queued)
+            queued += q_len
             if snap.current is not None:
                 if snap.paused:
                     paused += 1
+                    state = "paused"
                 else:
                     playing += 1
+                    state = "playing"
+            else:
+                state = "idle"
+            vc = getattr(session, "voice_client", None)
+            connected = False
+            voice_latency_ms: float | None = None
+            if vc is not None:
+                is_conn = getattr(vc, "is_connected", None)
+                try:
+                    connected = bool(is_conn()) if callable(is_conn) else False
+                except Exception:  # noqa: BLE001 - best-effort diagnostic snapshot
+                    connected = False
+                for attr in ("average_latency", "latency"):
+                    raw_lat = getattr(vc, attr, None)
+                    if isinstance(raw_lat, (int, float)) and math.isfinite(raw_lat) and raw_lat >= 0:
+                        voice_latency_ms = round(float(raw_lat) * 1000.0, 1)
+                        break
+            cur_meta = getattr(snap.current, "meta", None) if snap.current is not None else None
+            cur_primary = getattr(snap.current, "primary", None) if snap.current is not None else None
+            cur_kind = getattr(getattr(cur_primary, "kind", None), "value", None)
+            duration_s = None
+            if isinstance(cur_meta, dict) and isinstance(cur_meta.get("duration"), (int, float)):
+                duration_s = cur_meta["duration"]
+            pos_raw = getattr(snap, "position", None)
+            pos_s = round(float(pos_raw), 1) if isinstance(pos_raw, (int, float)) and math.isfinite(pos_raw) else None
+            prefetch_task = getattr(session, "_prefetch_task", None)
+            sessions_info.append(
+                {
+                    "session_index": idx,
+                    "connected": connected,
+                    "state": state,
+                    "queue_len": q_len,
+                    "source_kind": cur_kind,
+                    "duration_s": duration_s,
+                    "position_s": pos_s,
+                    "repeat": getattr(snap, "repeat", "off"),
+                    "autoplay": bool(autoplay_cache.get(gid, False)),
+                    "prefetch_ready": getattr(session, "_prefetched", None) is not None,
+                    "prefetch_in_flight": prefetch_task is not None and not prefetch_task.done(),
+                    "voice_latency_ms": voice_latency_ms,
+                    "retained_tasks": len(getattr(session, "_retained_tasks", ()) or ()),
+                }
+            )
 
         def _sem_used(sem: Any, limit: int) -> str:
             val = getattr(sem, "_value", None)
@@ -257,17 +296,20 @@ class AdminCommandsMixin:
             return f"?/{limit}"
 
         tidal_cache = getattr(self.tidal, "_cache", {}) or {}
-        caches = {
-            name: len(tidal_cache[name])
-            for name in ("search", "rec_search", "track", "isrc")
-            if name in tidal_cache
-        }
+        caches = {str(name): len(bucket) for name, bucket in tidal_cache.items()}
         lfm_cache = getattr(self, "_lastfm_similar_cache", None)
         if lfm_cache is not None:
             caches["lastfm"] = len(lfm_cache)
 
+        raw_gw = getattr(self.bot, "latency", None)
+        gw_latency_ms = (
+            round(float(raw_gw) * 1000.0, 1)
+            if isinstance(raw_gw, (int, float)) and math.isfinite(raw_gw) and raw_gw >= 0
+            else None
+        )
+
         worker = getattr(self.youtube_resolver, "_worker", self.youtube_resolver)
-        runtime_use = {
+        runtime_use: dict[str, Any] = {
             "sessions": len(sessions),
             "playing": playing,
             "paused": paused,
@@ -276,8 +318,75 @@ class AdminCommandsMixin:
             "ext_slots_in_use": _sem_used(getattr(getattr(self, "_ext_runner", None), "slots", None), 2),
             "extractor_slots_in_use": _sem_used(getattr(worker, "_slots", None), 2),
             "batch_slots_in_use": _sem_used(getattr(worker, "_batch_slots", None), 1),
+            "rec_slots_in_use": _sem_used(getattr(self, "_recommendation_lookup_slots", None), 2),
             "caches": caches,
+            "tidal_inflight": len(getattr(self.tidal, "_inflight", {}) or {}),
+            "cog_tasks": len(getattr(self, "_tasks", ()) or ()),
+            "progress_tasks": len(getattr(self, "_progress_tasks", {}) or {}),
+            "autoplay_tasks": len(getattr(self, "_autoplay_tasks", {}) or {}),
+            "recommendation_tasks": len(getattr(self, "_recommendation_tasks", {}) or {}),
+            "retired_sessions": len(getattr(self.backend, "_retired", ()) or ()),
+            "pending_connects": len(getattr(self.backend, "_pending", {}) or {}),
+            "ffmpeg_cleanup_tasks": len(getattr(self.source_factory, "_cleanup_tasks", ()) or ()),
+            "ffmpeg_last_failure": getattr(self.source_factory, "last_failure", None),
+            "gateway_latency_ms": gw_latency_ms,
+            "process": collect_process_metrics(),
         }
+        return runtime_use, sessions_info
+
+    @tidalsetup.command(name="stats")
+    @commands.is_owner()
+    @app_commands.describe(action="Use 'export' for a downloadable JSON report, or 'reset' to clear stats.")
+    async def tidalsetup_stats(
+        self,
+        ctx: commands.Context,
+        action: Literal["export", "reset"] | None = None,
+    ) -> None:
+        """Show runtime latency, cache/prefetch hit rates, stuck ops, or export JSON."""
+        if action == "reset":
+            self.telemetry.reset()
+            await self._reply(ctx, "Telemetry stats reset.")
+            return
+        if action == "export":
+            interaction = getattr(ctx, "interaction", None)
+            if interaction is not None and not interaction.response.is_done():
+                await ctx.defer()
+            runtime_use, sessions_info = self._collect_telemetry_context()
+            from .playback.diagnostics import collect_diagnostics
+            try:
+                diag_text = await collect_diagnostics(
+                    self.bot, self.backend, self.source_factory,
+                    tidal_authenticated=self.tidal.cached_login_state,
+                    guild=None,
+                    deno_locator=self._native_deno_path,
+                    managed_deno_version=DENO_VERSION if self.runtime.locate("deno") else None,
+                )
+                diag_lines = [line.strip() for line in diag_text.splitlines() if line.strip()]
+            except Exception:  # noqa: BLE001 - diagnostics must never block analytics export
+                diag_lines = ["diagnostics unavailable"]
+            filename, payload_bytes, payload = self.telemetry.export_json(
+                runtime_use=runtime_use,
+                diagnostics=diag_lines,
+                sessions=sessions_info,
+            )
+            flags = payload.get("health_flags") or []
+            crit = sum(1 for f in flags if f.get("severity") == "critical")
+            warn = sum(1 for f in flags if f.get("severity") == "warning")
+            flag_text = f"{len(flags)} flag(s) ({crit} critical, {warn} warning)" if flags else "no issues flagged"
+            caption = (
+                f"Analytics export ready (`{len(payload_bytes) / 1024:.1f} KB`) — "
+                f"uptime `{int(payload['uptime_seconds'])}s`, "
+                f"`{len(payload['stages'])}` stage(s), "
+                f"`{len(payload['active_operations'])}` active, "
+                f"{flag_text}. No URLs, tokens, guild IDs, or track titles included."
+            )
+            await ctx.send(
+                caption,
+                file=discord.File(io.BytesIO(payload_bytes), filename=filename),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        runtime_use, _ = self._collect_telemetry_context()
         report = self.telemetry.format_report(runtime_use=runtime_use)
         await ctx.send(report, allowed_mentions=discord.AllowedMentions.none())
 

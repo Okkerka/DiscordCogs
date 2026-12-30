@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import time
 import unicodedata
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping
 from collections import OrderedDict, defaultdict, deque
@@ -210,7 +211,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         "_admission_generations", "_autoplay_cache", "_guild_settings_cache", "_queue_views",
         "_lastfm_api_key", "_lastfm_key_loaded", "_lastfm_similar_cache",
         "_ext_runner",
-        "runtime", "attachment_resolver", "telemetry",
+        "runtime", "attachment_resolver", "telemetry", "_loop_lag_task", "_cmd_starts",
     )
 
     def __init__(self, bot: Red):
@@ -239,6 +240,8 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             bot, resolver, self.source_factory, self, telemetry=self.telemetry,
         )
         self._closing = False
+        self._loop_lag_task: asyncio.Task[None] | None = None
+        self._cmd_starts: dict[int, tuple[float, str]] = {}
         self._guild_generations: Dict[int, int] = defaultdict(int)
         self._admission_generations: Dict[int, int] = defaultdict(int)
         self._stop_generations: Dict[int, int] = defaultdict(int)
@@ -262,6 +265,7 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                 "SpotifyClientCredentials": globals().get("SpotifyClientCredentials"),
                 "MemoryCacheHandler": globals().get("MemoryCacheHandler"),
             },
+            telemetry=self.telemetry,
         )
         self._youtube_catalog = YouTubeCatalog(
             bot,
@@ -353,6 +357,8 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
                 self._persistent_view = PlayerControllerView(self)
                 self.bot.add_view(self._persistent_view)
                 self.tidal.start_refresh_loop()
+                if isinstance(self, TidalPlayerExp):
+                    self._start_loop_lag_monitor()
                 await self._warm_native_runtime()
                 self._initialized = True
         except BaseException as error:
@@ -413,6 +419,14 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._closing = True
         self._initialized = False
         log.info("TidalPlayerExp shutdown: stopping background tasks")
+        if self._loop_lag_task is not None:
+            self._loop_lag_task.cancel()
+            try:
+                await self._loop_lag_task
+            except asyncio.CancelledError:
+                pass
+            self._loop_lag_task = None
+        self._cmd_starts.clear()
         for ev in self._cancel_events.values():
             ev.set()
         tasks = {
@@ -479,6 +493,43 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
         self._controller_last_refresh.clear()
         self.telemetry.reset()
         log.info("TidalPlayerExp cog unloaded")
+
+    def _start_loop_lag_monitor(self) -> None:
+        if self._loop_lag_task is not None and not self._loop_lag_task.done():
+            return
+        self._loop_lag_task = asyncio.create_task(self._loop_lag_monitor(), name="tidalplayerexp-loop-lag")
+
+    async def _loop_lag_monitor(self) -> None:
+        interval = 5.0
+        while not self._closing:
+            started = time.monotonic()
+            await asyncio.sleep(interval)
+            if self._closing:
+                return
+            lag = max(0.0, (time.monotonic() - started) - interval)
+            self.telemetry.record_loop_lag(lag)
+
+    async def cog_before_invoke(self, ctx: commands.Context) -> None:
+        # Delegate first so expired interactions cancel before recording state.
+        await super().cog_before_invoke(ctx)
+        cmd = getattr(ctx, "command", None)
+        cmd_name = getattr(cmd, "qualified_name", None) or getattr(cmd, "name", None) or "unknown"
+        if len(self._cmd_starts) >= 256:
+            oldest = next(iter(self._cmd_starts), None)
+            if oldest is not None:
+                self._cmd_starts.pop(oldest, None)
+        self._cmd_starts[id(ctx)] = (time.monotonic(), str(cmd_name))
+
+    async def cog_after_invoke(self, ctx: commands.Context) -> None:
+        entry = self._cmd_starts.pop(id(ctx), None)
+        if entry is None:
+            return
+        started, cmd_name = entry
+        elapsed = max(0.0, time.monotonic() - started)
+        failed = bool(getattr(ctx, "command_failed", False))
+        self.telemetry.observe(
+            "command", cmd_name, elapsed, outcome="error" if failed else "ok"
+        )
 
     @property
     def _last_progress_edit(self) -> Dict[int, float]:
@@ -580,7 +631,13 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
         cmd_name = getattr(ctx, "command", None)
-        msg, should_log, err_type = self._classify_command_error(commands, error, str(cmd_name) if cmd_name else None)
+        msg, should_log, err_type = TidalPlayerExp._classify_command_error(
+            commands, error, str(cmd_name) if cmd_name else None
+        )
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None and err_type:
+            telemetry.incr("command_error", err_type)
+            telemetry.record_event("command", str(cmd_name or "unknown"), outcome="error", detail=err_type)
         if should_log:
             log.error("Unhandled error in command %s (%s)", cmd_name, err_type)
         try:
@@ -612,7 +669,13 @@ class TidalPlayerExp(PlaybackCommands, ControllerLifecycleMixin, Recommendations
             except (discord.HTTPException, discord.Forbidden, discord.NotFound):
                 pass
 
-        msg, should_log, err_type = self._classify_command_error(app_commands, error)
+        msg, should_log, err_type = TidalPlayerExp._classify_command_error(app_commands, error)
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None and err_type:
+            telemetry.incr("command_error", err_type)
+            cmd = getattr(interaction, "command", None)
+            cmd_label = getattr(cmd, "qualified_name", None) or getattr(cmd, "name", None) or "unknown"
+            telemetry.record_event("command", str(cmd_label), outcome="error", detail=err_type)
         if should_log:
             log.error("Unhandled error in app command %s (%s)", interaction.command, err_type)
         await _respond(msg)

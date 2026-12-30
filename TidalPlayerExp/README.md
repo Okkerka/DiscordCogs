@@ -71,10 +71,14 @@ The bot needs Connect and Speak permissions. Playback controls require you to be
 in its voice channel. `setup doctor` is owner-only and checks local versions,
 voice readiness, FFmpeg features, YouTube dependencies, cached TIDAL login state,
 and voice ownership. It does not connect, fetch media, or revalidate credentials.
-`setup stats [reset]` (owner-only) reports in-memory runtime analytics: live
-in-flight/stuck operations, per-stage p50/p95/max latencies, cache and prefetch
-hit rates, FFmpeg copy/encode counts, worker slot usage, and recent slow,
-timeout, or error incidents (never logging URLs, tokens, or raw exceptions).
+`setup stats [export|reset]` (owner-only) reports in-memory runtime analytics:
+live in-flight/stuck operations, per-stage min/avg/p50/p90/p95/p99/max latencies
+and histograms, event-loop lag, cache/prefetch/coalesce hit rates, FFmpeg
+copy/encode counts, voice/provider retries, worker slot usage, process resource
+metrics, a rolling 60-minute timeline, and recent slow, timeout, or error events.
+Run `setup stats export` (or `/setup stats action:export`) to download a full
+sanitized JSON report file (no URLs, tokens, guild IDs, track titles, or raw
+exceptions).
 
 If voice connects but a track is skipped, run `setup doctor` immediately
 after the failure, without reloading. `FFmpeg last failure` gives the most recent

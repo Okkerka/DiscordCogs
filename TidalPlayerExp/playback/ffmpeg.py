@@ -572,6 +572,10 @@ class FFmpegSourceFactory:
     def _record_failure(self, summary: str) -> None:
         self._last_failure = summary
         log.warning("FFmpeg startup failed: %s", summary)
+        if self._telemetry is not None:
+            category = summary.split(" ", 1)[0]
+            self._telemetry.incr("ffmpeg_failure", category)
+            self._telemetry.record_event("ffmpeg", category, outcome="error")
 
     def _check_sync(self) -> FFmpegCapability | None:
         try:
@@ -609,7 +613,8 @@ class FFmpegSourceFactory:
             return None
 
     async def _perform_check(self) -> FFmpegCapability:
-        capability = await asyncio.to_thread(self._check_sync)
+        with track_optional(self._telemetry, "ffmpeg_probe", "check"):
+            capability = await asyncio.to_thread(self._check_sync)
         if capability is None:
             raise PlaybackUnavailable()
         return capability
@@ -888,6 +893,7 @@ class FFmpegSourceFactory:
                 raise PlaybackUnavailable()
             if self._telemetry is not None:
                 self._telemetry.incr("ffmpeg_mode", "retry_encode")
+                self._telemetry.record_event("ffmpeg", "retry_encode", outcome="warning")
             retry = await self._construct(capability, source, copied=False)
             retry_failed = False
             try:

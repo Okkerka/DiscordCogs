@@ -13,7 +13,7 @@ import discord
 from .errors import PlaybackUnavailable
 from .interfaces import PlaybackEventSink, SourceResolver
 from .session import NativePlaybackSession
-from .telemetry import PlaybackTelemetry
+from .telemetry import PlaybackTelemetry, track_optional
 
 if TYPE_CHECKING:
     from .ffmpeg import AudioSourceFactory
@@ -195,10 +195,11 @@ class NativePlaybackBackend:
             self._validate(guild, channel)
             if attempt.invalid or guild.voice_client is not None:
                 raise PlaybackUnavailable()
-            voice = await channel.connect(
-                timeout=self._connect_timeout, reconnect=True, self_deaf=True,
-                cls=create_voice,
-            )
+            with track_optional(self._telemetry, "voice_connect", "connect"):
+                voice = await channel.connect(
+                    timeout=self._connect_timeout, reconnect=True, self_deaf=True,
+                    cls=create_voice,
+                )
             if created is None or created.voice_client is not voice:
                 raise PlaybackUnavailable()
             self._validate(guild, channel)
@@ -212,12 +213,21 @@ class NativePlaybackBackend:
             self._retired.discard(created)
             self._empty_since[guild.id] = self._clock()
             self._ensure_housekeeping()
+            if self._telemetry is not None:
+                self._telemetry.incr("voice", "connected")
+                self._telemetry.record_event("voice", "connected")
             return created
         except asyncio.CancelledError:
             if created is not None:
                 await self._try_dispose(created)
             raise
-        except Exception:  # noqa: BLE001 - Discord/provider errors must never escape
+        except Exception as exc:  # noqa: BLE001 - Discord/provider errors must never escape
+            if self._telemetry is not None:
+                key = "connect_timeout" if isinstance(exc, TimeoutError) else "connect_failed"
+                self._telemetry.incr("voice", key)
+                self._telemetry.record_event(
+                    "voice", "connect_failed", outcome="error", detail=type(exc).__name__
+                )
             if created is not None:
                 await self._try_dispose(created)
         finally:
@@ -243,6 +253,10 @@ class NativePlaybackBackend:
         if not only_if_idle:
             await session.close()
         self._retired.discard(session)
+        if self._telemetry is not None:
+            tag = "idle_disconnect" if only_if_idle else "session_disposed"
+            self._telemetry.incr("voice", tag)
+            self._telemetry.record_event("voice", tag)
 
     async def _try_dispose(self, session: NativePlaybackSession, *, only_if_idle: bool = False) -> bool:
         try:

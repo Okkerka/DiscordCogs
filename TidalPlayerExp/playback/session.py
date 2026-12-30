@@ -328,16 +328,19 @@ class NativePlaybackSession:
         """Restart the same finite track at an absolute offset, preserving its queue."""
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
             return False
-        async with self._lock:
-            if self._closed or self._current is None or not 0 <= seconds < self._current.meta["duration"]:
-                return False
-            previous = self._runner
-            barrier = self._replace_current(float(seconds))
-        # A sink can reenter seek from the worker itself; mirror skip and return
-        # so the old worker can unwind instead of awaiting its own cleanup.
-        if previous is not asyncio.current_task():
-            await self._wait_predecessor(barrier)
-        return True
+        if self._telemetry is not None:
+            self._telemetry.incr("playback_op", "seek")
+        with track_optional(self._telemetry, "playback_op", "seek"):
+            async with self._lock:
+                if self._closed or self._current is None or not 0 <= seconds < self._current.meta["duration"]:
+                    return False
+                previous = self._runner
+                barrier = self._replace_current(float(seconds))
+            # A sink can reenter seek from the worker itself; mirror skip and return
+            # so the old worker can unwind instead of awaiting its own cleanup.
+            if previous is not asyncio.current_task():
+                await self._wait_predecessor(barrier)
+            return True
 
     async def set_volume(self, percent: int) -> None:
         """Set 0–150 percent gain, rebuffering current audio at its existing position."""
@@ -458,65 +461,68 @@ class NativePlaybackSession:
         nobody asked to skip. A seek or rebuffer replacement of the same song
         still counts, so misses never strand the panel's own click.
         """
-        async with self._lock:
-            if self._closed:
-                return False
-            if self._current is None:
-                # Inside a rebuffer window the replacement is parked before it
-                # starts: a click naming the replaced song still means skip,
-                # dropping the parked song instead of no-oping the click.
-                pending = self._next_entry
-                if pending is None:
+        if self._telemetry is not None:
+            self._telemetry.incr("playback_op", "skip")
+        with track_optional(self._telemetry, "playback_op", "skip"):
+            async with self._lock:
+                if self._closed:
                     return False
-                if entry_id is not None and entry_id not in (pending.entry_id, pending.replaces_entry_id):
-                    return False
-                self._next_entry = None
-                self._release_entry(pending)
-                # The dropped song takes the recorded seek intent with it.
-                self._pause_on_start = False
-                self._paused = False
-                self._paused_at = None
-                if not self._queue:
-                    previous = self._runner
-                    if previous is not None and previous is not asyncio.current_task() and not previous.done():
-                        previous.cancel()
-                    deps: list[Awaitable[object]] = []
-                    for dep in (self._cleanup_barrier, previous):
-                        if dep is not None and not dep.done():
-                            deps.append(dep)
-                    barrier = asyncio.gather(*deps, return_exceptions=True) if deps else None
-                    self._cleanup_barrier = barrier
+                if self._current is None:
+                    # Inside a rebuffer window the replacement is parked before it
+                    # starts: a click naming the replaced song still means skip,
+                    # dropping the parked song instead of no-oping the click.
+                    pending = self._next_entry
+                    if pending is None:
+                        return False
+                    if entry_id is not None and entry_id not in (pending.entry_id, pending.replaces_entry_id):
+                        return False
+                    self._next_entry = None
+                    self._release_entry(pending)
+                    # The dropped song takes the recorded seek intent with it.
+                    self._pause_on_start = False
+                    self._paused = False
+                    self._paused_at = None
+                    if not self._queue:
+                        previous = self._runner
+                        if previous is not None and previous is not asyncio.current_task() and not previous.done():
+                            previous.cancel()
+                        deps: list[Awaitable[object]] = []
+                        for dep in (self._cleanup_barrier, previous):
+                            if dep is not None and not dep.done():
+                                deps.append(dep)
+                        barrier = asyncio.gather(*deps, return_exceptions=True) if deps else None
+                        self._cleanup_barrier = barrier
+                        self._running = True
+                        self._runner = asyncio.create_task(
+                            self._restart(barrier, pending)
+                        )
+                        return True
+                    # Dropping the parked replacement must not strand the tracks
+                    # already waiting (repeat hand-off can leave a live worker
+                    # parked with a non-empty queue). Keep it running, or start a
+                    # successor if the worker has already unwound.
                     self._running = True
-                    self._runner = asyncio.create_task(
-                        self._restart(barrier, pending)
-                    )
+                    if self._runner is None or self._runner.done():
+                        self._runner = asyncio.create_task(
+                            self._restart(self._cleanup_barrier, None)
+                        )
                     return True
-                # Dropping the parked replacement must not strand the tracks
-                # already waiting (repeat hand-off can leave a live worker
-                # parked with a non-empty queue). Keep it running, or start a
-                # successor if the worker has already unwound.
+                if entry_id is not None and (
+                    self._current.entry_id != entry_id
+                    and self._current.replaces_entry_id != entry_id
+                ):
+                    return False
+                ended = self._current
+                previous = self._interrupt()
+                barrier = self._cleanup_barrier
                 self._running = True
-                if self._runner is None or self._runner.done():
-                    self._runner = asyncio.create_task(
-                        self._restart(self._cleanup_barrier, None)
-                    )
-                return True
-            if entry_id is not None and (
-                self._current.entry_id != entry_id
-                and self._current.replaces_entry_id != entry_id
-            ):
-                return False
-            ended = self._current
-            previous = self._interrupt()
-            barrier = self._cleanup_barrier
-            self._running = True
-            self._runner = asyncio.create_task(self._restart(barrier, ended))
-        # A sink can reenter skip from the worker itself. It must return so that
-        # the old worker can unwind and let its successor run.
-        if previous is not asyncio.current_task():
-            await self._wait_predecessor(barrier)
-            await asyncio.sleep(0)
-        return True
+                self._runner = asyncio.create_task(self._restart(barrier, ended))
+            # A sink can reenter skip from the worker itself. It must return so that
+            # the old worker can unwind and let its successor run.
+            if previous is not asyncio.current_task():
+                await self._wait_predecessor(barrier)
+                await asyncio.sleep(0)
+            return True
 
     @staticmethod
     async def _wait_predecessor(previous: Awaitable[object] | None) -> None:
@@ -533,17 +539,20 @@ class NativePlaybackSession:
         Retaining the queue also retains the session's playback preferences and
         halt state; only a stop that discards the queue resets them.
         """
-        async with self._lock:
-            if clear_queue:
-                self._clear_queue()
-                self._repeat = "off"
-                self._failures = 0
-            self._running = False
-            previous = self._interrupt()
-            barrier = self._cleanup_barrier
-            self._runner = asyncio.create_task(self._restart(barrier, None))
-        if previous is not asyncio.current_task():
-            await self._wait_predecessor(barrier)
+        if self._telemetry is not None:
+            self._telemetry.incr("playback_op", "stop")
+        with track_optional(self._telemetry, "playback_op", "stop"):
+            async with self._lock:
+                if clear_queue:
+                    self._clear_queue()
+                    self._repeat = "off"
+                    self._failures = 0
+                self._running = False
+                previous = self._interrupt()
+                barrier = self._cleanup_barrier
+                self._runner = asyncio.create_task(self._restart(barrier, None))
+            if previous is not asyncio.current_task():
+                await self._wait_predecessor(barrier)
 
     async def close(self, *, only_if_idle: bool = False) -> bool:
         """Idempotently stop and disconnect only while the client is still owned.
@@ -688,7 +697,10 @@ class NativePlaybackSession:
         if resolved.start_delay > 0:
             # YouTube withholds ad-bearing media URLs until the pre-roll
             # window elapses; opening the source earlier returns HTTP 403.
-            await asyncio.sleep(resolved.start_delay)
+            if self._telemetry is not None:
+                self._telemetry.incr("playback", "start_delay_waits")
+            with track_optional(self._telemetry, "youtube_start_delay", entry.primary.kind.value):
+                await asyncio.sleep(resolved.start_delay)
         # Flat playlist/API metadata can omit duration. Publish the actual
         # resolved duration without mutating the queue entry or known values.
         if entry.meta["duration"] <= 0 and resolved.duration is not None:
@@ -808,6 +820,7 @@ class NativePlaybackSession:
         except Exception:  # noqa: BLE001 - speculative prefetch must never disrupt playback
             if self._telemetry is not None:
                 self._telemetry.incr("prefetch", "failed")
+                self._telemetry.record_event("prefetch", "failed", outcome="error", detail=target.primary.kind.value)
             return
         finally:
             if self._prefetch_task is asyncio.current_task():
@@ -836,6 +849,7 @@ class NativePlaybackSession:
             if entry.fallback is not None:
                 if self._telemetry is not None:
                     self._telemetry.incr("playback", "fallback_used")
+                    self._telemetry.record_event("playback", "fallback_used", outcome="warning", detail=entry.primary.kind.value)
                 try:
                     if not self._owned() or not self._voice_client.is_connected():
                         return None
@@ -944,6 +958,7 @@ class NativePlaybackSession:
                     if not failed:
                         if self._telemetry is not None:
                             self._telemetry.incr("playback", "started")
+                            self._telemetry.record_event("playback", "track_started", detail=entry.primary.kind.value)
                         await self._notify("started", entry, generation)
                         async with self._lock:
                             if self._generation != generation or self._closed:
@@ -994,9 +1009,12 @@ class NativePlaybackSession:
             if failed:
                 if self._telemetry is not None:
                     self._telemetry.incr("playback", "failed")
+                    self._telemetry.record_event("playback", "track_failed", outcome="error", detail=entry.primary.kind.value)
                 await self._notify("failed", entry, generation)
                 previous = None
             else:
+                if self._telemetry is not None:
+                    self._telemetry.incr("playback", "finished_clean")
                 previous = entry
             if self._generation != generation:
                 return
